@@ -3,6 +3,7 @@ locals {
   bucket  = "${var.name_prefix}-tfstate-${local.account}-${var.region}"
   oidc    = "token.actions.githubusercontent.com"
   arn     = data.aws_partition.p.partition
+  sub     = var.github_subject_prefix != "" ? var.github_subject_prefix : "repo:${var.github_repository}"
 }
 
 # ---- remote state: versioned, encrypted, private, TLS only; locking is the lockfile in the bucket ----
@@ -68,7 +69,7 @@ data "aws_iam_policy_document" "trust_plan" {
     condition {
       test     = "StringLike"
       variable = "${local.oidc}:sub"
-      values   = ["repo:${var.github_repository}:pull_request", "repo:${var.github_repository}:ref:refs/heads/main"]
+      values   = ["${local.sub}:pull_request", "${local.sub}:ref:refs/heads/main"]
     }
   }
 }
@@ -89,7 +90,7 @@ data "aws_iam_policy_document" "trust_apply" {
     condition {
       test     = "StringEquals"
       variable = "${local.oidc}:sub"
-      values   = [for e in var.apply_environments : "repo:${var.github_repository}:environment:${e}"]
+      values   = [for e in var.apply_environments : "${local.sub}:environment:${e}"]
     }
   }
 }

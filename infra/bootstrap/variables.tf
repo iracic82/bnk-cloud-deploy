@@ -8,6 +8,17 @@ variable "github_repository" {
   description = "owner/name of the repository whose workflows may assume the roles."
 }
 
+variable "github_subject_prefix" {
+  type        = string
+  default     = ""
+  description = <<-EOT
+    OIDC "sub" prefix GitHub puts in this repository's tokens. Empty = "repo:<github_repository>".
+    Repositories with immutable subjects (GitHub's default for new repos) use owner and repo IDs:
+    gh api repos/<owner>/<repo>/actions/oidc/customization/sub -q .sub_claim_prefix
+    (e.g. "repo:owner@123/name@456"). IDs survive renames and cannot be taken by a new repo of the same name.
+  EOT
+}
+
 variable "name_prefix" {
   type        = string
   default     = "bnk-eks"
