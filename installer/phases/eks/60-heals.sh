@@ -23,6 +23,14 @@ if kubectl -n f5-cne-core get cm f5-toda-fluentd-custom >/dev/null 2>&1 && \
    ! kubectl -n f5-cne-core get cm f5-toda-fluentd-custom -o jsonpath='{.data.stdout\.conf}' | grep -qE '^\s*@type stdout'; then
   kubectl -n f5-cne-core patch cm f5-toda-fluentd-custom --type=merge -p '{"data":{"stdout.conf":"<store>\n  @type stdout\n</store>\n"}}' >/dev/null
   kubectl -n f5-cne-core delete pod -l app=toda-fluentd --wait=false >/dev/null; healed=1; ok "heal tmm-log-stream"; fi
+# tmm-nic-lost (seen on EKS 2026-12-28): the ENI was detached and re-attached while TMM ran. TMM stays
+# 7/7 Running and every status stays True, but no traffic passes: its NIC is gone from the pod and
+# the re-attached one sits on the host. A fresh TMM pod gets it back through the host-device CNI.
+att="$(aws ec2 describe-network-interfaces --region "$AWS_REGION" --network-interface-ids "$EXT_ENI" --query 'NetworkInterfaces[0].Attachment.AttachTime' --output text 2>/dev/null || true)"
+start="$(kubectl -n f5-cne-system get pods -l app=f5-tmm -o jsonpath='{.items[0].status.startTime}' 2>/dev/null || true)"
+if [[ "$att" != None && -n "$att" && -n "$start" ]] && (( $(date -d "$att" +%s) > $(date -d "$start" +%s) )); then
+  kubectl -n f5-cne-system delete pod -l app=f5-tmm --wait=false >/dev/null; healed=1
+  ok "heal tmm-nic-lost: ENI re-attached at $att after TMM started at $start, TMM restarted"; fi
 # controller IRSA lost (e.g. FLO re-rendered the Deployment)
 if ! kubectl -n f5-cne-system get sa f5-cne-controller -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' | grep -q arn:; then
   # shellcheck disable=SC1091

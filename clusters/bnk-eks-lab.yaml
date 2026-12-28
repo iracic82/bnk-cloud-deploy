@@ -22,8 +22,12 @@ aws:
     client_cidrs: [10.60.0.0/16] # who may reach Gateway VIPs
   gpu_nodes:
     enabled: true # switched on only for the inference test window, then off again
-    instance_type: g6.xlarge
     count: 2 # 2 workers: routing and prefix-affinity are only measurable with more than one
+    instance_types:
+      - g6.xlarge
+      - g5.xlarge
+    azs:
+      - us-east-1a
   api_allowed_cidrs:
     - 0.0.0.0/0
   api_public_open_ack: true # lab: laptop on VPN + GitHub-hosted runners have no fixed IP. Production: runner/admin CIDRs only

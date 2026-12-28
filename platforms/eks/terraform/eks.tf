@@ -74,10 +74,13 @@ locals {
   # Exists only while gpu_nodes.enabled is true: flip it off in git and the group (and its cost) is gone.
   gpu_group = try(local.gpu.enabled, false) ? {
     gpu = {
-      name                          = "${local.name}-gpu"
-      ami_type                      = "AL2023_x86_64_NVIDIA"
-      instance_types                = [local.gpu.instance_type]
-      subnet_ids                    = module.vpc.private_subnets
+      name     = "${local.name}-gpu"
+      ami_type = "AL2023_x86_64_NVIDIA"
+      # Several types: EC2 launches whichever has capacity (g6.xlarge ran out in us-east-1b on
+      # 2026-12-28). One AZ, chosen in the cluster file: capacity is per AZ, and the TMM's AZ keeps
+      # picker <-> worker traffic in-AZ.
+      instance_types                = try(local.gpu.instance_types, [local.gpu.instance_type])
+      subnet_ids                    = [for i, az in local.aws.azs : module.vpc.private_subnets[i] if contains(try(local.gpu.azs, local.aws.azs), az)]
       min_size                      = local.gpu.count
       max_size                      = local.gpu.count
       desired_size                  = local.gpu.count
