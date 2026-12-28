@@ -14,7 +14,8 @@ spec:
     spec:
       serviceAccountName: bnk-installer
       restartPolicy: Never
-      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      # fsGroup + 0440: secret files are root-owned, so uid 10001 needs group read (0400 = Permission denied, tested)
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: install
           image: RUNNER_IMAGE
@@ -26,4 +27,4 @@ spec:
           volumeMounts: [{name: secrets, mountPath: /secrets, readOnly: true}]
       volumes:
         - name: secrets
-          secret: {secretName: bnk-install-secrets, defaultMode: 0400}
+          secret: {secretName: bnk-install-secrets, defaultMode: 0440}
