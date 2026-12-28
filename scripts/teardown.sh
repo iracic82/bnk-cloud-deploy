@@ -26,6 +26,16 @@ if aws eks describe-cluster --name "$N" --region "$R" >/dev/null 2>&1; then
 fi
 if [[ "$LOCAL" == 1 ]]; then terraform -chdir="$TF" init -input=false >/dev/null
 else terraform -chdir="$TF" init -input=false -reconfigure -backend-config="bucket=$BUCKET" -backend-config="key=$P/$N.tfstate" -backend-config="region=$R" >/dev/null; fi
+# Node groups Terraform never recorded (an apply interrupted after CreateNodegroup, 2026-12-28) would
+# make the cluster delete fail half way: remove them first.
+known="$(terraform -chdir="$TF" state list 2>/dev/null | grep 'aws_eks_node_group.this' | while read -r a; do
+  terraform -chdir="$TF" state show -no-color "$a" | awk '$1=="node_group_name"{gsub(/"/,"",$3); print $3}'; done)"
+for ng in $(aws eks list-nodegroups --cluster-name "$N" --region "$R" --query nodegroups --output text 2>/dev/null); do
+  grep -qx "$ng" <<<"$known" && continue
+  echo "node group $ng is not in Terraform state: deleting"
+  aws eks delete-nodegroup --cluster-name "$N" --nodegroup-name "$ng" --region "$R" >/dev/null
+  aws eks wait nodegroup-deleted --cluster-name "$N" --nodegroup-name "$ng" --region "$R"
+done
 terraform -chdir="$TF" destroy -input=false -auto-approve -var "cluster_file=$ROOT/$F"
 # Leftovers Terraform never owned: CSI volumes, and available ENIs tagged for the cluster
 for v in $(aws ec2 describe-volumes --region "$R" --filters "Name=tag-key,Values=kubernetes.io/cluster/$N" Name=status,Values=available --query 'Volumes[].VolumeId' --output text); do
