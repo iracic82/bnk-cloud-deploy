@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Offline: render every template against fake facts and require valid YAML with no unresolved ${VAR}.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export CLUSTER=t MANIFEST_VERSION=2.4.3 CA_ISSUER=t-ca DEPLOYMENT_SIZE=Small STORAGE_CLASS=bnk-gp3 TMM_MTU=9000 \
+  VPC_ID=vpc-0 AWS_REGION=us-east-1 EXT_IFNAME=ens8 EXT_IFNAME_UPPER=ENS8 EXT_PCI=0000:00:08.0 TMM_CPU=2 \
+  TMM_MEMORY=8Gi TMM_HUGEPAGES=4Gi PAL_CPU_SET=0,2 SERVICE_CIDR=172.20.0.0/16 EXT_PREFIX=10.60.10 AZ=us-east-1a \
+  VPC_CIDR=10.60.0.0/16 MGMT_CIDR=10.60.11.0/24 MGMT_SUBNET=subnet-1 EXT_CIDR=10.60.10.0/24 EXT_SUBNET=subnet-2
+# shellcheck source=../installer/lib/common.sh
+source "$ROOT/installer/lib/common.sh"
+fail=0
+for t in "$ROOT"/platforms/*/manifests/*.yaml; do
+  out="$(render "$t")"
+  if grep -q '\${' <<<"$out"; then echo "FAIL unresolved variable in $t"; fail=1; fi
+  yq -e 'true' >/dev/null <<<"$out" || { echo "FAIL invalid YAML from $t"; fail=1; }
+  echo "ok  $(basename "$t") ($(yq -N '.kind' <<<"$out" | tr '\n' ' '))"
+done
+for f in "$ROOT"/clusters/*.yaml; do
+  v="$(yq -r .bnk "$f")"; [[ -f "$ROOT/releases/bnk/$v.yaml" ]] || { echo "FAIL $f names BNK $v, no release file"; fail=1; }
+  yq -r .name "$f" | grep -qE '^bnk-eks-[a-z0-9-]+$' || { echo "FAIL $f: name must start with bnk-eks-"; fail=1; }
+done
+exit $fail

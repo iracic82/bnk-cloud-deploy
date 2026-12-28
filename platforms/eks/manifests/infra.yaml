@@ -1,0 +1,31 @@
+# BNK 2.4 Infra for one TMM leg (ens8). Pools are /27s around the nominal .240 (F5 IPAM splits pools
+# into blocks and rejects /32 and /30); every pool needs availabilityZone on AWS.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: ${CLUSTER}-gatewayclass}
+spec:
+  controllerName: f5.com/f5-cne-system-f5-cne-controller
+  description: F5 BIG-IP Kubernetes Gateway
+---
+apiVersion: gateway.k8s.f5.com/v1alpha1
+kind: Infra
+metadata:
+  name: infra
+  namespace: f5-cne-system
+  labels: {app.kubernetes.io/managed-by: bnk-cloud-deploy, app.kubernetes.io/instance: ${CLUSTER}}
+spec:
+  ipams:
+    - name: ext-selfip
+      ipPools: [{rangeStart: "${EXT_PREFIX}.224", rangeEnd: "${EXT_PREFIX}.254", availabilityZone: "${AZ}"}]
+    - name: listener-pool
+      ipPools: [{rangeStart: "${EXT_PREFIX}.100", rangeEnd: "${EXT_PREFIX}.199", availabilityZone: "${AZ}"}]
+  networkAttachments:
+    - {name: ext-attach, networkAttachmentDefinitions: [{name: external-netdevice}]}
+  networks:
+    - name: ext-vlan-infra
+      type: vlan
+      vlan: {tag: 0, mtu: ${TMM_MTU}, networkAttachmentRef: {name: ext-attach}, ipamRefs: [{name: ext-selfip}]}
+  egressDefaults: {subnet: 192.168.0.0/16, port: 4789, networkRef: {name: ext-vlan-infra}}
+  staticRoutes:
+    - {name: vpc, destinations: ["${VPC_CIDR}"], nextHop: "${EXT_PREFIX}.1"}
+    - {name: default, destinations: ["0.0.0.0/0"], nextHop: "${EXT_PREFIX}.1"}

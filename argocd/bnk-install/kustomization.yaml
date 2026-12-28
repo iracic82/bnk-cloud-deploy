@@ -1,0 +1,6 @@
+# Rendered by the Argo CD Application "bnk-<cluster>". The pipeline sets the image digest and the
+# cluster file via kustomize edits in the Application (see argocd/applications.sh).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: bnk-system
+resources: [rbac.yaml, job.yaml]

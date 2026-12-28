@@ -1,0 +1,30 @@
+name: bench
+# On demand: AIPerf (client) + server metrics (vLLM, Dynamo, EPP, GPU) reconciled, and iperf3 through
+# TMM. Results are uploaded as an artifact with a markdown report per run.
+on:
+  workflow_dispatch:
+    inputs:
+      cluster: {description: "clusters/<name>.yaml", required: true}
+      target: {description: "direct | bnk-rr | bnk-epp", required: true, default: bnk-epp}
+      workload: {description: "smoke | sweep | prefix", required: true, default: smoke}
+      url: {description: "base URL of the target (VIP or Service)", required: true}
+      model: {description: "served model name", required: true, default: Qwen/Qwen3-0.6B}
+permissions: {contents: read, id-token: write}
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    environment: bnk-eks
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
+      - run: aws eks update-kubeconfig --name "$(yq -r .name '${{ inputs.cluster }}')" --region "${{ vars.AWS_REGION }}"
+      - env: {T: "${{ inputs.target }}", W: "${{ inputs.workload }}", U: "${{ inputs.url }}", M: "${{ inputs.model }}"}
+        run: |
+          case "$T" in direct|bnk-rr|bnk-epp) ;; *) echo "::error::bad target"; exit 1;; esac
+          case "$W" in smoke|sweep|prefix) ;; *) echo "::error::bad workload"; exit 1;; esac
+          tests/bench/run.sh --target "$T" --workload "$W" --url "$U" --model "$M" \
+            --scrape "dynamo:nvidia.com/dynamo-component-type=worker:8000"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "bench-${{ inputs.target }}-${{ inputs.workload }}", path: tests/bench/results/}

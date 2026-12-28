@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Bootstrap Argo CD on a cluster (once) and register its Applications. Idempotent.
+#   argocd/applications.sh --cluster clusters/bnk-eks-lab.yaml --repo https://github.com/<o>/<r>.git --revision main --image <ref@digest>
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; source "$ROOT/installer/lib/common.sh"; DRY_RUN=0
+while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --repo) REPO=$2; shift 2;;
+  --revision) REV=$2; shift 2;; --image) IMAGE=$2; shift 2;; *) echo "unknown $1"; exit 2;; esac; done
+CLUSTER="$(yq -r .name "$CLUSTER_FILE")"; REGION="$(yq -r .aws.region "$CLUSTER_FILE")"
+FACTS="$(aws ssm get-parameter --region "$REGION" --name "/bnk-cloud-deploy/$CLUSTER/facts" --query Parameter.Value --output text)"
+helm repo add argo https://argoproj.github.io/argo-helm >/dev/null 2>&1 || true
+helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace --version "$(yq -r .argocd_chart "$ROOT/releases/tools.yaml")" \
+  --set configs.params."server\.insecure"=true --wait --timeout 10m >/dev/null
+ok "Argo CD $(yq -r .argocd_chart "$ROOT/releases/tools.yaml") ready"
+kubectl create namespace bnk-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n bnk-system create secret generic bnk-install-secrets --from-file=far.json="$FAR_PULL_JSON" \
+  --from-file=license.jwt="$BNK_LICENSE_FILE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: bnk-$CLUSTER, namespace: argocd}
+spec:
+  project: default
+  source:
+    repoURL: $REPO
+    targetRevision: $REV
+    path: argocd/bnk-install
+    kustomize:
+      images: ["RUNNER_IMAGE=$IMAGE"]
+      patches:
+        - target: {kind: ServiceAccount, name: bnk-installer}
+          patch: '[{"op":"replace","path":"/metadata/annotations/eks.amazonaws.com~1role-arn","value":"$(jq -r .installer_role_arn <<<"$FACTS")"}]'
+        - target: {kind: Job}
+          patch: '[{"op":"replace","path":"/spec/template/spec/containers/0/args/1","value":"$CLUSTER_FILE"}]'
+  destination: {server: https://kubernetes.default.svc}
+  syncPolicy:
+    automated: {prune: false, selfHeal: true}
+    retry: {limit: 2, backoff: {duration: 2m}}
+YAML
+ok "Application bnk-$CLUSTER -> $REPO@$REV (installer $IMAGE)"

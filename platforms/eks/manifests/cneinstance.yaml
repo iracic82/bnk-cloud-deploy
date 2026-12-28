@@ -1,0 +1,57 @@
+# BNK on EKS, AWS cloud mode. From awsbnkctl internal/k8s/manifests/shared/cneinstance.yaml.tmpl,
+# values as its applyDefaults sets them (TMM cpu 2 / 8Gi / 4Gi hugepages / PAL 0,2).
+apiVersion: k8s.f5.com/v1
+kind: CNEInstance
+metadata:
+  name: ${CLUSTER}-bnk
+  namespace: f5-cne-system
+  labels: {app.kubernetes.io/managed-by: bnk-cloud-deploy, app.kubernetes.io/instance: ${CLUSTER}}
+spec:
+  product: {gatewayAPI: true, type: BNK}
+  manifestVersion: "${MANIFEST_VERSION}"
+  wholeCluster: true
+  telemetry: {loggingSubsystem: {enabled: true}, metricSubsystem: {enabled: true}}
+  certificate: {clusterIssuer: ${CA_ISSUER}}
+  deploymentSize: "${DEPLOYMENT_SIZE}"
+  storageClassName: ${STORAGE_CLASS}
+  registry: {uri: repo.f5.com, imagePullSecrets: [{name: far-secret}], imagePullPolicy: IfNotPresent}
+  networkAttachments: [external-netdevice]
+  dynamicRouting: {enabled: true}
+  firewallACL: {enabled: true}
+  pseudoCNI: {enabled: true}
+  coreCollection: {enabled: true}
+  intelligentLB: {enabled: true}
+  eppNamespaces: ["All"]
+  tmmReplicas: 1
+  advanced:
+    coremon: {hostPath: true}
+    envDiscovery: {enabled: false}      # its checks expect DPU/SR-IOV; on AWS they only fail Available
+    cneController:
+      env:
+        - {name: TMM_DEFAULT_MTU, value: "${TMM_MTU}"}
+        - {name: CLOUD_ENV, value: "true"}
+        - {name: CLOUD_PROVIDER, value: "aws"}
+        - {name: CLOUD_NETWORK_CONFIGMAP, value: "cloud-network-mapping"}
+        - {name: PLATFORM_TYPE, value: "AWS"}
+        - {name: CLOUD_VPC, value: "${VPC_ID}"}
+        - {name: CLOUD_REGION, value: "${AWS_REGION}"}
+        - {name: CLOUD_HOST_DEVICE_NAME, value: "${EXT_IFNAME}"}
+        - {name: CLOUD_HOST_DEVICE_TAG, value: "f5-cne-device"}
+        - {name: USE_GATEWAY_SETTINGS, value: "true"}      # else the 2.4 Infra/GatewaySettings reconcilers never run
+        - {name: MAX_ACTIVE_TMM_REPLICAS, value: "32"}     # FLO 2.30 drops it; without it every TMM stays standby
+    demoMode: {enabled: false}
+    maintenanceMode: {enabled: false}
+    tmm:
+      resources:
+        limits: {cpu: "${TMM_CPU}", memory: "${TMM_MEMORY}", hugepages-2Mi: "${TMM_HUGEPAGES}"}
+        requests: {cpu: "${TMM_CPU}", memory: "${TMM_MEMORY}", hugepages-2Mi: "${TMM_HUGEPAGES}"}
+      env:
+        - {name: TMM_CALICO_ROUTER, value: "default"}
+        - {name: ZEBOS_STATE, value: "legacy"}
+        - {name: TMM_DEFAULT_MTU, value: "${TMM_MTU}"}
+        - {name: PAL_CPU_SET, value: "${PAL_CPU_SET}"}
+        - {name: TMM_MAPRES_ADDL_VETHS_ON_DP, value: "TRUE"}
+        - {name: TMM_K8S_ROUTES, value: "${SERVICE_CIDR}"}  # keeps DNS, dSSM and logging on eth0 once Infra sets a default route
+        - {name: TMM_GENERIC_SOCKET_DRIVER, value: "true"}
+        - {name: ROBIN_VFIO_RESOURCE_1, value: "${EXT_IFNAME}"}
+        - {name: "PCIDEVICE_INTEL_COM_${EXT_IFNAME_UPPER}", value: "${EXT_PCI}"}

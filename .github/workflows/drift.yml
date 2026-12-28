@@ -1,0 +1,28 @@
+name: drift
+# Every 6 hours: plan each enabled cluster. Any change (a replaced TMM node that lost its ENI, a hand
+# edit in the console) opens or updates one issue per cluster.
+on:
+  schedule: [{cron: "17 */6 * * *"}]
+  workflow_dispatch: {}
+permissions: {contents: read, id-token: write, issues: write}
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: "1.16.1", terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_PLAN_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
+      - env: {GH_TOKEN: "${{ github.token }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+        run: |
+          for f in $(ci/affected.sh --all); do
+            n="$(yq -r .name "$f")"; p="$(yq -r .platform "$f")"; tf="platforms/$p/terraform"
+            terraform -chdir="$tf" init -input=false -reconfigure -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}" >/dev/null
+            set +e; terraform -chdir="$tf" plan -input=false -lock=false -no-color -detailed-exitcode -var "cluster_file=$PWD/$f" > plan.txt 2>&1; rc=$?; set -e
+            [ "$rc" = 0 ] && continue
+            title="drift: $n"
+            body="$(printf 'terraform plan exit %s\n\n```\n%s\n```' "$rc" "$(tail -c 50000 plan.txt)")"
+            num="$(gh issue list --state open --search "$title in:title" --json number -q '.[0].number')"
+            if [ -n "$num" ]; then gh issue comment "$num" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
+          done

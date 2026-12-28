@@ -1,0 +1,13 @@
+# The installer creates cluster-scoped objects (CRDs, ClusterIssuers, GatewayClass, RBAC), so it needs
+# cluster-admin inside the cluster. Its AWS rights are the narrow IRSA role (facts + self IP only).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bnk-installer
+  annotations: {eks.amazonaws.com/role-arn: INSTALLER_ROLE_ARN}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: bnk-installer}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+subjects: [{kind: ServiceAccount, name: bnk-installer, namespace: bnk-system}]

@@ -1,0 +1,13 @@
+# Dynamo release. Source: github.com/ai-dynamo/dynamo release v1.8.0 (2026-12-18, latest stable on 2026-12-28).
+version: "1.8.0"
+platform_chart: oci://nvcr.io/nvidia/ai-dynamo/dynamo-platform   # verify path in the Puget lab before relying on it
+platform_chart_version: "1.8.0"
+images:
+  frontend: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
+  sidecar: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.8.0
+  vllm: vllm/vllm-openai:v0.32.0        # engine image the 1.8.0 sidecar example pairs with (dynamo18 lab)
+defaults:
+  event_plane: zmq                      # 1.8 chart default; NATS and etcd off, discovery via the Kubernetes API
+  kv_events_ports: [20080, 20180]       # vLLM EngineCore ZMQ publishers (dynamo18 lab, 2026-12-21)
+notes:
+  - "upstream lib/sidecar/vllm/deploy/agg.yaml passes --reasoning-parser none, which vLLM v0.32.0 rejects: omit it"

@@ -1,0 +1,111 @@
+name: deploy
+# Merge to main = intent. Each affected cluster: terraform apply, then BNK install/converge, then smoke
+# tests. The apply role only works inside the protected "bnk-eks" environment: its required
+# reviewers are the approval gate. A queued deploy waits; one is never cancelled half way.
+on:
+  push:
+    branches: [main]
+    paths: [clusters/**, platforms/**, releases/**, installer/**]
+  workflow_dispatch:
+    inputs:
+      cluster: {description: "clusters/<name>.yaml (empty = every enabled cluster)", required: false, default: ""}
+permissions: {contents: read, id-token: write}
+concurrency: {group: bnk-deploy, cancel-in-progress: false}
+# vars.BNK_INSTALLER picks who installs BNK on the cluster: "argocd" (GitOps, default) or "pipeline".
+jobs:
+  image:
+    # The installer runner image for exactly this commit, referenced by digest (Argo CD mode).
+    if: vars.BNK_INSTALLER != 'pipeline'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read, packages: write}
+    outputs: {ref: "${{ steps.ref.outputs.ref }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}"}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: "ghcr.io/${{ github.repository }}-runner:${{ github.sha }}"
+          build-args: |
+            KUBECTL=v1.35.0
+      - id: ref
+        run: echo "ref=ghcr.io/${{ github.repository }}-runner@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+  targets:
+    runs-on: ubuntu-24.04
+    outputs: {clusters: "${{ steps.t.outputs.clusters }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - id: t
+        env: {IN: "${{ inputs.cluster }}", BEFORE: "${{ github.event.before }}", AFTER: "${{ github.sha }}", EV: "${{ github.event_name }}"}
+        run: |
+          if [ "$EV" = workflow_dispatch ] && [ -n "$IN" ]; then
+            printf '%s' "$IN" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' && [ -f "$IN" ] || { echo "::error::not a cluster file"; exit 1; }
+            list="$IN"
+          elif [ "$EV" = workflow_dispatch ]; then list="$(ci/affected.sh --all)"
+          else list="$(ci/affected.sh "$BEFORE" "$AFTER")"; fi
+          echo "clusters=$(printf '%s\n' $list | jq -R . | jq -sc 'map(select(length>0))')" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: [targets, image]
+    if: always() && needs.targets.result == 'success' && needs.targets.outputs.clusters != '[]' && needs.image.result != 'failure'
+    strategy: {fail-fast: false, max-parallel: 1, matrix: {cluster: "${{ fromJson(needs.targets.outputs.clusters) }}"}}
+    runs-on: ubuntu-24.04
+    environment: bnk-eks
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: "1.16.1", terraform_wrapper: false}
+      - uses: azure/setup-helm@v4
+        with: {version: v3.19.0}
+      - uses: azure/setup-kubectl@v4
+        with: {version: v1.35.0}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 7200}
+      - name: terraform apply
+        env: {F: "${{ matrix.cluster }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+        run: |
+          n="$(yq -r .name "$F")"; p="$(yq -r .platform "$F")"; tf="platforms/$p/terraform"
+          terraform -chdir="$tf" init -input=false -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform -chdir="$tf" apply -input=false -auto-approve -var "cluster_file=$PWD/$F" \
+            -var 'admin_role_arns=${{ vars.EKS_ADMIN_ROLE_ARNS }}'
+          aws eks update-kubeconfig --name "$n" --region "$(yq -r .aws.region "$F")"
+      - name: secrets
+        env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}
+        run: |
+          [ -n "$FAR_PULL_B64" ] && [ -n "$BNK_LICENSE_JWT" ] || { echo "::error::FAR_PULL_B64 and BNK_LICENSE_JWT secrets are required"; exit 1; }
+          umask 077; printf '%s' "$FAR_PULL_B64" > "$RUNNER_TEMP/far.json"; printf '%s' "$BNK_LICENSE_JWT" > "$RUNNER_TEMP/license.jwt"
+      - name: install BNK (pipeline mode)
+        if: vars.BNK_INSTALLER == 'pipeline'
+        env: {FAR_PULL_JSON: "${{ runner.temp }}/far.json", BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"}
+        run: |
+          installer/install.sh --cluster "${{ matrix.cluster }}" --plan
+          installer/install.sh --cluster "${{ matrix.cluster }}"
+      - name: install BNK (Argo CD mode)
+        if: vars.BNK_INSTALLER != 'pipeline'
+        env: {FAR_PULL_JSON: "${{ runner.temp }}/far.json", BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"}
+        run: |
+          n="$(yq -r .name "${{ matrix.cluster }}")"
+          argocd/applications.sh --cluster "${{ matrix.cluster }}" --image "${{ needs.image.outputs.ref }}" \
+            --repo "${{ github.server_url }}/${{ github.repository }}.git" --revision "${{ github.sha }}"
+          kubectl -n argocd annotate application "bnk-$n" argocd.argoproj.io/refresh=hard --overwrite >/dev/null
+          for i in $(seq 1 120); do
+            st="$(kubectl -n argocd get application "bnk-$n" -o jsonpath='{.status.operationState.phase}/{.status.sync.status}/{.status.health.status}')"
+            echo "$st"; case "$st" in Succeeded/Synced/Healthy) exit 0;; Failed/*|Error/*) break;; esac; sleep 30
+          done
+          kubectl -n bnk-system logs -l job-name --tail=200 --prefix || true
+          exit 1
+      - name: smoke tests
+        run: tests/smoke.sh --cluster "${{ matrix.cluster }}"
+      - name: diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide | grep -vE 'Running|Completed' || true
+          kubectl -n f5-cne-system get cneinstance,infra -o yaml | yq '.items[].status' || true
+          kubectl -n f5-cne-core logs deploy/f5-lifecycle-operator --tail=80 || true
+          kubectl -n f5-cne-system logs deploy/f5-cne-controller -c f5-cne-controller --tail=80 || true
+      - name: wipe secrets
+        if: always()
+        run: rm -f "$RUNNER_TEMP/far.json" "$RUNNER_TEMP/license.jwt"

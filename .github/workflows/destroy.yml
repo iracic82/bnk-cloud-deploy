@@ -1,0 +1,30 @@
+name: destroy
+# Manual only, and only with the cluster name typed twice. Removes the BNK objects that hold AWS
+# resources first (LoadBalancer Services, PVCs, CRs with finalizers), then terraform destroy, then
+# sweeps what Terraform never knew about (CSI-provisioned EBS volumes, stray CNI ENIs).
+on:
+  workflow_dispatch:
+    inputs:
+      cluster: {description: "clusters/<name>.yaml", required: true}
+      confirm: {description: "type the cluster name again", required: true}
+permissions: {contents: read, id-token: write}
+concurrency: {group: bnk-deploy, cancel-in-progress: false}
+jobs:
+  destroy:
+    runs-on: ubuntu-24.04
+    environment: bnk-eks-destroy
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: "1.16.1", terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 3600}
+      - name: check confirmation
+        env: {F: "${{ inputs.cluster }}", C: "${{ inputs.confirm }}"}
+        run: |
+          printf '%s' "$F" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' && [ -f "$F" ] || { echo "::error::not a cluster file"; exit 1; }
+          [ "$(yq -r .name "$F")" = "$C" ] || { echo "::error::confirmation does not match the cluster name"; exit 1; }
+      - name: teardown
+        env: {BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+        run: scripts/teardown.sh --cluster "${{ inputs.cluster }}" --state-bucket "$BUCKET" --yes

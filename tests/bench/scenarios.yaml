@@ -1,0 +1,27 @@
+# What each benchmark compares. Every scenario is measured from the client (AIPerf) and from the
+# servers (vLLM, Dynamo frontend, F5 EPP, GPU), and reconcile.py checks the two views agree.
+targets:
+  direct:   {desc: "one vLLM worker Service, no BNK (baseline)"}
+  bnk-rr:   {desc: "BNK Gateway -> HTTPRoute -> plain Service (round robin)"}
+  bnk-epp:  {desc: "BNK Gateway -> HTTPRoute -> InferencePool, F5 EPP picks the pod"}
+
+workloads:
+  smoke:
+    args: [--concurrency, "2", --request-count, "20", --synthetic-input-tokens-mean, "128",
+           --synthetic-input-tokens-stddev, "0", --output-tokens-mean, "64", --output-tokens-stddev, "0"]
+  sweep:                       # one run per concurrency level
+    concurrency: [1, 4, 8, 16, 32]
+    args: [--request-count, "200", --synthetic-input-tokens-mean, "512", --synthetic-input-tokens-stddev, "0",
+           --output-tokens-mean, "128", --output-tokens-stddev, "0"]
+  prefix:                      # KV-aware routing: few long shared prefixes, many requests
+    args: [--concurrency, "8", --request-count, "300", --num-prefix-prompts, "8", --prefix-prompt-length, "1024",
+           --synthetic-input-tokens-mean, "64", --synthetic-input-tokens-stddev, "0",
+           --output-tokens-mean, "64", --output-tokens-stddev, "0"]
+
+common_args: [--endpoint-type, chat, --streaming, --extra-inputs, "ignore_eos:true",
+              --random-seed, "42", --warmup-request-count, "4"]
+
+thresholds:                    # reconcile.py fails the run when one is exceeded
+  output_tokens_diff_pct: 1.0  # client-counted vs server generation_tokens
+  itl_vs_chunk_diff_pct: 10.0  # client inter_chunk_latency vs server inter_token_latency
+  error_rate_pct: 0.0

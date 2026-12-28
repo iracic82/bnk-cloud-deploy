@@ -1,0 +1,29 @@
+# Argo CD runs this on every sync of the Application, after the rest is applied. The installer
+# converges, so a sync on a healthy cluster changes nothing. A failed Job fails the sync.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: bnk-install-
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 5400
+  template:
+    spec:
+      serviceAccountName: bnk-installer
+      restartPolicy: Never
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: install
+          image: RUNNER_IMAGE
+          args: [--cluster, CLUSTER_FILE]
+          env:
+            - {name: FAR_PULL_JSON, value: /secrets/far.json}
+            - {name: BNK_LICENSE_FILE, value: /secrets/license.jwt}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: false}
+          volumeMounts: [{name: secrets, mountPath: /secrets, readOnly: true}]
+      volumes:
+        - name: secrets
+          secret: {secretName: bnk-install-secrets, defaultMode: 0400}

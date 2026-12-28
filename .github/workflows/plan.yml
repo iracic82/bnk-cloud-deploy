@@ -1,0 +1,33 @@
+name: plan
+# Pull request: terraform plan for every cluster the change affects, posted as one PR comment.
+# Read-only role (plan), assumed through GitHub OIDC: no AWS keys exist anywhere.
+on:
+  pull_request:
+    paths: [clusters/**, platforms/**, releases/**, installer/**]
+permissions: {contents: read, id-token: write, pull-requests: write}
+concurrency: {group: "plan-${{ github.event.pull_request.number }}", cancel-in-progress: true}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: "1.16.1", terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_PLAN_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
+      - name: plan affected clusters
+        env: {BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.sha }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+        run: |
+          echo "## terraform plan" > "$RUNNER_TEMP/comment.md"
+          for f in $(ci/affected.sh "$BASE" "$HEAD"); do
+            n="$(yq -r .name "$f")"; tf="platforms/$(yq -r .platform "$f")/terraform"
+            terraform -chdir="$tf" init -input=false -reconfigure -backend-config="bucket=$BUCKET" \
+              -backend-config="key=$(yq -r .platform "$f")/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}" >/dev/null
+            terraform -chdir="$tf" plan -input=false -lock=false -no-color -var "cluster_file=$PWD/$f" > "$RUNNER_TEMP/$n.plan" 2>&1 || true
+            { echo "### $n"; grep -E '^Plan:|No changes|Error' "$RUNNER_TEMP/$n.plan" | head -5
+              echo '<details><summary>full plan</summary>'; echo; echo '```'; tail -c 60000 "$RUNNER_TEMP/$n.plan"; echo '```'; echo '</details>'; } >> "$RUNNER_TEMP/comment.md"
+          done
+      - name: comment
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: gh pr comment "${{ github.event.pull_request.number }}" --edit-last --body-file "$RUNNER_TEMP/comment.md" || gh pr comment "${{ github.event.pull_request.number }}" --body-file "$RUNNER_TEMP/comment.md"

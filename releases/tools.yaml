@@ -1,0 +1,12 @@
+# Benchmark and test tooling. One place to bump; the bench jobs read these at run time.
+aiperf: "0.15.0" # pip index versions aiperf, 2026-12-28
+python_image: python:3.12-slim
+iperf3_image: networkstatic/iperf3:latest # TODO pin by digest before release
+cni_plugins: v1.10.0
+nvidia_device_plugin: v0.20.2
+kubectl: v1.35.0
+helm: v3.19.0
+yq: v4.47.2
+awscli: 2.44.8
+argocd_chart: 10.20.14
+runner_image: ghcr.io/iracic82/bnk-cloud-deploy-runner
