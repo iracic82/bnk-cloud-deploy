@@ -60,7 +60,11 @@ spec:
 YAML
 kubectl -n "$NS" rollout status deploy/echo --timeout=180s >/dev/null
 t "Gateway Programmed" 'for i in $(seq 30); do kubectl -n $NS get gateway smoke -o jsonpath="{.status.conditions[?(@.type==\"Programmed\")].status}" | grep -qx True && break; sleep 10; done; kubectl -n $NS get gateway smoke -o jsonpath="{.status.conditions[?(@.type==\"Programmed\")].status}" | grep -qx True'
-t "VIP $VIP is on TMM's ENI (cloud mode, via IRSA)" 'aws ec2 describe-network-interfaces --region $R --network-interface-ids $(jq -r .enis.ext.id <<<"$FACTS") --query "NetworkInterfaces[0].PrivateIpAddresses[].PrivateIpAddress" --output text | tr "\t" "\n" | grep -qx $VIP'
+# EC2 describe calls are eventually consistent, and the controller may assign, unassign and re-assign
+# within seconds while a new Gateway reconciles (seen on 2.4.3): poll for up to 60 s, never read once.
+vip_on_eni() { aws ec2 describe-network-interfaces --region "$R" --network-interface-ids "$(jq -r .enis.ext.id <<<"$FACTS")" \
+  --query "NetworkInterfaces[0].PrivateIpAddresses[].PrivateIpAddress" --output text | tr "\t" "\n" | grep -qx "$VIP"; }
+t "VIP $VIP is on TMM's ENI (cloud mode, via IRSA)" 'for i in $(seq 12); do vip_on_eni && break; sleep 5; done; vip_on_eni'
 # shellcheck disable=SC2034  # read inside the eval in t()
 out="$(kubectl -n "$NS" run "curl-$RANDOM" --rm -i --restart=Never --image=curlimages/curl:8.11.1 --command -- \
   sh -c "ok=0; for i in \$(seq 20); do curl -s -m 3 http://$VIP/hostname && echo && ok=\$((ok+1)); done; echo OK=\$ok" 2>/dev/null || true)"
