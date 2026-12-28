@@ -1,0 +1,47 @@
+# Dynamo ${DYNAMO_VERSION} sidecar vLLM backend, KV events over ZMQ (no NATS), one worker per GPU node.
+# Based on ai-dynamo/dynamo v1.8.0 lib/sidecar/vllm/deploy/agg.yaml, as run in the dynamo18 lab.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata: {name: vllm-agg, namespace: ${NS}}
+spec:
+  backendFramework: vllm
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: bnk-cloud-deploy/role, operator: In, values: [system]}]}]}}}
+        containers:
+        - name: main
+          image: ${IMG_FRONTEND}
+          env: [{name: DYN_ROUTER_MODE, value: kv}]
+  - name: worker
+    type: worker
+    replicas: ${WORKERS}
+    podTemplate:
+      spec:
+        nodeSelector: {bnk-cloud-deploy/role: gpu}
+        tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - {labelSelector: {matchLabels: {nvidia.com/dynamo-component-type: worker}}, topologyKey: kubernetes.io/hostname}
+        initContainers:
+        - name: runtime
+          image: ${IMG_SIDECAR}
+          command: [dynamo-vllm-sidecar]
+          args: [--grpc-endpoint, 127.0.0.1:30001]
+          restartPolicy: Always
+        containers:
+        - name: main
+          image: ${IMG_VLLM}
+          env: [{name: VLLM_USE_RUST_FRONTEND, value: "1"}]
+          startupProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 180}
+          readinessProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3}
+          livenessProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6}
+          resources: {limits: {nvidia.com/gpu: "1"}, requests: {ephemeral-storage: 20Gi}}
+          command: [vllm, serve, "${MODEL}"]
+          args: [--host, 0.0.0.0, --grpc-port, "30001", --gpu-memory-utilization, "0.85", --max-model-len, "4096",
+                 --block-size, "${BLOCK_SIZE}",
+                 --kv-events-config, '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","replay_endpoint":"tcp://*:${REPLAY_PORT}","enable_kv_cache_events":true}']

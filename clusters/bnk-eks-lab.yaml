@@ -23,9 +23,13 @@ aws:
   gpu_nodes:
     enabled: false # switched on only for the inference test window, then off again
     instance_type: g6.xlarge
-    count: 1
+    count: 2 # 2 workers: routing and prefix-affinity are only measurable with more than one
   api_allowed_cidrs:
     - 0.0.0.0/0
   api_public_open_ack: true # lab: laptop on VPN + GitHub-hosted runners have no fixed IP. Production: runner/admin CIDRs only
 inference:
   epp_namespaces: [dynamo]
+  model: Qwen/Qwen3-0.6B
+  vips:
+    epp: 110
+    frontend: 111

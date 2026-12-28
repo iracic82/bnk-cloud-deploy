@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Inference stage: NVIDIA Dynamo on the cluster's GPU nodes, behind BNK with F5's endpoint picker.
+# Needs a BNK-ready cluster (installer/install.sh) with gpu_nodes.enabled and the nodes joined.
+#   apps/dynamo/install.sh --cluster clusters/bnk-eks-lab.yaml [--plan]
+#   apps/dynamo/install.sh --cluster clusters/bnk-eks-lab.yaml --uninstall
+# Versions come from releases/dynamo/<cluster .dynamo>.yaml and releases/tools.yaml, nothing here.
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+trap 'printf "  ✗ failed: %s:%s: %s\n" "${BASH_SOURCE[0]#"$ROOT"/}" "$LINENO" "$BASH_COMMAND" >&2' ERR
+DRY_RUN=0; UNINSTALL=0; export DRY_RUN   # read by plan() in common.sh
+while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --plan) DRY_RUN=1; shift;;
+  --uninstall) UNINSTALL=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
+# shellcheck source=../../installer/lib/common.sh
+source "$ROOT/installer/lib/common.sh"
+REL="$ROOT/releases/dynamo/$(cl .dynamo).yaml"; [[ -f "$REL" ]] || die "no release file $REL"
+dy() { yq -r "$1" "$REL"; }
+export CLUSTER NS=dynamo DYNAMO_VERSION MODEL BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND
+CLUSTER="$(cl .name)"; DYNAMO_VERSION="$(dy .version)"; MODEL="$(cl .inference.model)"
+BLOCK_SIZE="$(dy .f5epp.block_size)"; REPLAY_PORT="$(dy .f5epp.zmq_replay_port)"; WORKERS="$(cl '.aws.gpu_nodes.count')"
+IMG_FRONTEND="$(dy .images.frontend)"; IMG_SIDECAR="$(dy .images.sidecar)"; IMG_VLLM="$(dy .images.vllm)"
+REGION="$(cl .aws.region)"
+FACTS="$(aws ssm get-parameter --region "$REGION" --name "/bnk-cloud-deploy/$CLUSTER/facts" --query Parameter.Value --output text)"
+EXT="$(jq -r .subnets.ext.cidr <<<"$FACTS")"; P="${EXT%.*/*}"
+VIP_EPP="$P.$(cl .inference.vips.epp)"; VIP_FRONTEND="$P.$(cl .inference.vips.frontend)"
+M="$ROOT/apps/dynamo/manifests"
+
+if [[ "$UNINSTALL" == 1 ]]; then
+  # reverse order; the operator must still run while its DGD is deleted (finalizers)
+  render "$M/inference.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
+  render "$M/dgd.yaml" | kubectl delete --ignore-not-found --wait=true --timeout=300s -f - >/dev/null || true
+  helm -n dynamo-system uninstall dynamo-platform --wait >/dev/null 2>&1 || true
+  kubectl delete -f "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/$(yq -r .nvidia_device_plugin "$ROOT/releases/tools.yaml")/deployments/static/nvidia-device-plugin.yml" --ignore-not-found >/dev/null
+  ok "Dynamo, picker, gateways and device plugin removed (GPU nodes: set gpu_nodes.enabled false and apply)"; exit 0
+fi
+
+echo "Dynamo $DYNAMO_VERSION on $CLUSTER: $WORKERS worker(s), $MODEL$(plan && echo '  (plan)')"
+if [[ "$(cl .aws.gpu_nodes.enabled)" != "true" ]]; then plan && info "  (gpu_nodes.enabled is false: planning anyway, to check everything before paying for GPUs)" || die "gpu_nodes.enabled is false in $CLUSTER_FILE"; fi
+[[ "$(kubectl get cneinstance -A -o jsonpath='{.items[0].status.conditions[?(@.type=="Available")].status}' 2>/dev/null)" == True ]] \
+  || plan || die "BNK is not ready: run installer/install.sh first"
+
+# 1. GPUs as a schedulable resource (AL2023 NVIDIA AMI ships driver + toolkit, not the device plugin)
+DP="$(yq -r .nvidia_device_plugin "$ROOT/releases/tools.yaml")"
+curl -fsSL "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/$DP/deployments/static/nvidia-device-plugin.yml" | kapply
+if ! plan; then
+  for _ in $(seq 60); do
+    n="$(kubectl get nodes -l bnk-cloud-deploy/role=gpu -o json | jq '[.items[] | select((.status.allocatable["nvidia.com/gpu"] // "0") | tonumber > 0)] | length')"
+    [[ "$n" -ge "$WORKERS" ]] && break; sleep 10; done
+  [[ "$n" -ge "$WORKERS" ]] || die "only $n of $WORKERS GPU nodes advertise nvidia.com/gpu"
+fi
+if plan; then ok "plan: NVIDIA device plugin $DP"; else ok "NVIDIA device plugin $DP: $n GPU node(s) schedulable"; fi
+
+# 2. Dynamo platform (operator, cluster-wide; NATS/etcd stay off in 1.8, events over ZMQ)
+if plan; then ok "plan: would install dynamo-platform $(dy .platform_chart_version)"
+else
+  helm upgrade --install dynamo-platform "$(dy .platform_chart)" -n dynamo-system --create-namespace --wait --timeout 10m >/dev/null
+  wait_crd dynamographdeployments.nvidia.com; ok "dynamo-platform $(dy .platform_chart_version)"
+fi
+
+# 3. the model graph, then the BNK side (picker, pool, two VIPs)
+kubectl create namespace "$NS" --dry-run=client -o yaml | kapply
+render "$M/dgd.yaml" | kapply_retry
+ok "DGD vllm-agg: $WORKERS worker(s), block size $BLOCK_SIZE, KV events :20080 replay :$REPLAY_PORT"
+render "$M/inference.yaml" | kapply_retry
+ok "InferencePool + F5EPP, VIPs $VIP_EPP (picker) and $VIP_FRONTEND (Dynamo frontend)"
+plan && { echo "done"; exit 0; }
+
+# 4. ready: every worker serving, both gateways programmed, one real completion through each VIP
+for _ in $(seq 90); do
+  r="$(kubectl -n "$NS" get pods -l nvidia.com/dynamo-component-type=worker -o json | jq '[.items[] | select(.status.containerStatuses // [] | all(.ready))] | length')"
+  [[ "$r" -ge "$WORKERS" ]] && break; sleep 20; done
+[[ "$r" -ge "$WORKERS" ]] || die "$r of $WORKERS workers ready after 30 min"
+ok "$r worker(s) ready"
+for g in inference-epp inference-frontend; do wait_cond Programmed 300 -n "$NS" gateway "$g" || die "Gateway $g not programmed"; done
+for v in "$VIP_EPP" "$VIP_FRONTEND"; do
+  out="$(kubectl -n "$NS" run "probe-$RANDOM" --rm -i --restart=Never --image=curlimages/curl:8.11.1 --command -- \
+    curl -s -m 60 "http://$v/v1/chat/completions" -H 'content-type: application/json' \
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":8}" 2>/dev/null || true)"
+  jq -e '.choices[0].message' >/dev/null 2>&1 <<<"$out" || die "no completion through $v: ${out:0:200}"
+  ok "completion through $v"
+done
+echo "done"

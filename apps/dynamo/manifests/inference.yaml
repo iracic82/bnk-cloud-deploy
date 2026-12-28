@@ -1,0 +1,63 @@
+# Two ways into the same workers, each behind its own BNK VIP:
+#   ${VIP_EPP}  -> InferencePool, F5's endpoint picker chooses the worker (prefix cache, load)
+#   ${VIP_FRONTEND} -> Dynamo's frontend, Dynamo's own KV router chooses
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata: {name: vllm-pool, namespace: ${NS}}
+spec:
+  selector: {matchLabels: {nvidia.com/dynamo-graph-deployment-name: vllm-agg, nvidia.com/dynamo-component-type: worker}}
+  targetPorts: [{number: 8000}]
+  endpointPickerRef: {name: vllm-pool-epp, port: {number: 9002}, failureMode: FailClose}
+---
+apiVersion: inference.k8s.f5.com/v1alpha1
+kind: F5EPP
+metadata: {name: vllm-pool-epp, namespace: ${NS}}
+spec:
+  poolRef: {name: vllm-pool}
+  engine: vllm
+  server: {modelServerMetricsPort: 8000, secureServing: false, metricsEndpointAuth: false}
+  tokenizer: {name: "${MODEL}"}
+  blockSize: ${BLOCK_SIZE}
+  eppConfig: {config: {plugins: [{name: zmq-wire, type: zmq-wire, parameters: {zmq_replay_port: ${REPLAY_PORT}}}]}}
+---
+apiVersion: gateway.k8s.f5.com/v1alpha1
+kind: GatewaySettings
+metadata: {name: inference, namespace: ${NS}}
+spec:
+  ingressConfig:
+    defaultListenerNetwork:
+      ipamRefs: [{name: listener-pool}]
+      networkRefs: [{name: ext-vlan-infra}]
+      sourceNATConfig: {type: Automap}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: inference-epp, namespace: ${NS}}
+spec:
+  gatewayClassName: ${CLUSTER}-gatewayclass
+  infrastructure: {parametersRef: {group: gateway.k8s.f5.com, kind: GatewaySettings, name: inference}}
+  addresses: [{type: IPAddress, value: "${VIP_EPP}"}]
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: chat-epp, namespace: ${NS}}
+spec:
+  parentRefs: [{name: inference-epp, sectionName: http}]
+  rules: [{matches: [{path: {type: PathPrefix, value: /v1}}], backendRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: vllm-pool, port: 8000}]}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: inference-frontend, namespace: ${NS}}
+spec:
+  gatewayClassName: ${CLUSTER}-gatewayclass
+  infrastructure: {parametersRef: {group: gateway.k8s.f5.com, kind: GatewaySettings, name: inference}}
+  addresses: [{type: IPAddress, value: "${VIP_FRONTEND}"}]
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: chat-frontend, namespace: ${NS}}
+spec:
+  parentRefs: [{name: inference-frontend, sectionName: http}]
+  rules: [{matches: [{path: {type: PathPrefix, value: /v1}}], backendRefs: [{name: vllm-agg-frontend, port: 8000}]}]

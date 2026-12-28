@@ -9,7 +9,8 @@ export CLUSTER=t MANIFEST_VERSION=2.4.3 CA_ISSUER=t-ca DEPLOYMENT_SIZE=Small STO
 # shellcheck source=../installer/lib/common.sh
 source "$ROOT/installer/lib/common.sh"
 fail=0
-for t in "$ROOT"/platforms/*/manifests/*.yaml; do
+export NS=dynamo DYNAMO_VERSION=1.8.0 MODEL=m WORKERS=2 BLOCK_SIZE=64 REPLAY_PORT=20180 IMG_FRONTEND=f IMG_SIDECAR=s IMG_VLLM=v VIP_EPP=10.60.10.110 VIP_FRONTEND=10.60.10.111
+for t in "$ROOT"/platforms/*/manifests/*.yaml "$ROOT"/apps/*/manifests/*.yaml; do
   out="$(render "$t")"
   if grep -q '\${' <<<"$out"; then echo "FAIL unresolved variable in $t"; fail=1; fi
   yq -e 'true' >/dev/null <<<"$out" || { echo "FAIL invalid YAML from $t"; fail=1; }

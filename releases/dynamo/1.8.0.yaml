@@ -1,6 +1,6 @@
 # Dynamo release. Source: github.com/ai-dynamo/dynamo release v1.8.0 (2026-12-18, latest stable on 2026-12-28).
 version: "1.8.0"
-platform_chart: oci://nvcr.io/nvidia/ai-dynamo/dynamo-platform   # verify path in the Puget lab before relying on it
+platform_chart: https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.8.0.tgz   # Dynamo docs; sha256 89933e19… = the chart the dynamo18 lab ran
 platform_chart_version: "1.8.0"
 images:
   frontend: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
