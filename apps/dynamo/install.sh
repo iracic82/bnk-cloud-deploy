@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Inference stage: NVIDIA Dynamo on the cluster's GPU nodes, behind BNK with F5's endpoint picker.
-# Needs a BNK-ready cluster (installer/install.sh) with gpu_nodes.enabled and the nodes joined.
+# Needs a BNK-ready cluster (installer/install.sh) with GPU nodes joined (gpu_nodes.enabled, or the e2e GPU window).
 #   apps/dynamo/install.sh --cluster clusters/bnk-eks-lab.yaml [--plan]
 #   apps/dynamo/install.sh --cluster clusters/bnk-eks-lab.yaml --uninstall
 # Versions come from releases/dynamo/<cluster .dynamo>.yaml and releases/tools.yaml, nothing here.
@@ -38,7 +38,13 @@ if [[ "$UNINSTALL" == 1 ]]; then
 fi
 
 echo "Dynamo $DYNAMO_VERSION on $CLUSTER: $WORKERS worker(s), $MODEL$(plan && echo '  (plan)')"
-if [[ "$(cl .aws.gpu_nodes.enabled)" != "true" ]]; then plan && info "  (gpu_nodes.enabled is false: planning anyway, to check everything before paying for GPUs)" || die "gpu_nodes.enabled is false in $CLUSTER_FILE"; fi
+# Gate on the cluster, not the file: the e2e GPU window (terraform gpu_override=on) adds GPU nodes
+# while git still says gpu_nodes.enabled false.
+GPU_NODES="$(kubectl get nodes -l bnk-cloud-deploy/role=gpu -o name | wc -l)"
+if [[ "$GPU_NODES" -eq 0 ]]; then
+  if plan; then info "  (no GPU nodes yet: planning anyway, to check everything before paying for GPUs)"
+  else die "no GPU nodes in $CLUSTER (label bnk-cloud-deploy/role=gpu): set gpu_nodes.enabled, or use the ci/e2e.sh GPU window"; fi
+fi
 [[ "$(kubectl get cneinstance -A -o jsonpath='{.items[0].status.conditions[?(@.type=="Available")].status}' 2>/dev/null)" == True ]] \
   || plan || die "BNK is not ready: run installer/install.sh first"
 

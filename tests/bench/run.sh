@@ -23,8 +23,11 @@ while [[ $# -gt 0 ]]; do case "$1" in
 AIPERF_VERSION=$(yq -r .aiperf "$ROOT/releases/tools.yaml"); IMAGE=$(yq -r .python_image "$ROOT/releases/tools.yaml")
 SC="$HERE/scenarios.yaml"
 mapfile -t COMMON < <(yq -r '.common_args[]' "$SC")
-mapfile -t WARGS < <(yq -r ".workloads.$WORKLOAD.args[]" "$SC")
-mapfile -t LEVELS < <(yq -r ".workloads.$WORKLOAD.concurrency[]? // \"\"" "$SC")
+# The workload name reaches yq as data (strenv), never as expression text.
+W="$WORKLOAD" yq -e '.workloads | has(strenv(W))' "$SC" >/dev/null 2>&1 || { echo "unknown workload '$WORKLOAD'"; exit 2; }
+[[ "$TARGET" =~ ^[a-z0-9-]+$ ]] || { echo "bad --target '$TARGET'"; exit 2; }
+mapfile -t WARGS < <(W="$WORKLOAD" yq -r '.workloads[strenv(W)].args[]' "$SC")
+mapfile -t LEVELS < <(W="$WORKLOAD" yq -r '.workloads[strenv(W)].concurrency[]? // ""' "$SC")
 
 urls=("${EXTRA_URLS[@]}")
 for s in "${SCRAPES[@]}"; do

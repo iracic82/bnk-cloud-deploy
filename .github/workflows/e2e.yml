@@ -1,7 +1,8 @@
 name: e2e
 # On demand: the whole path for one cluster file, with ci/e2e.sh doing the work (the same script runs
 # on a laptop). infra -> BNK -> smoke -> GPU on -> Dynamo -> bench (client + server reconciled) -> GPU off.
-# GPU off runs even when a step fails; "teardown" destroys the cluster at the end, pass or fail.
+# GPU off runs even when a step fails. "teardown" destroys the cluster afterwards, pass or fail, in a
+# separate job behind the bnk-eks-destroy environment and a typed confirmation (as destroy.yml).
 on:
   workflow_dispatch:
     inputs:
@@ -9,7 +10,8 @@ on:
       bench: {description: "bench workloads (empty = none)", required: false, default: "smoke prefix"}
       sweep: {description: "targets that get the concurrency sweep (empty = none)", required: false, default: "bnk-rr bnk-epp"}
       gpu: {description: "run the GPU stages (Dynamo + bench)", type: boolean, default: true}
-      teardown: {description: "destroy the cluster at the end", type: boolean, default: false}
+      teardown: {description: "destroy the cluster at the end (separate job, bnk-eks-destroy approval)", type: boolean, default: false}
+      confirm: {description: "teardown only: type the cluster name", required: false, default: ""}
 permissions: {contents: read, id-token: write}
 concurrency: {group: bnk-deploy, cancel-in-progress: false}   # shares the lock with deploy and destroy
 jobs:
@@ -43,6 +45,14 @@ jobs:
         with: {version: v1.35.0}
       - uses: aws-actions/configure-aws-credentials@v4
         with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 14400}
+      - name: validate inputs
+        id: validate
+        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench }}", SWEEP: "${{ inputs.sweep }}"}
+        run: |
+          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
+          for w in $BENCH; do [[ "$w" =~ ^(smoke|prefix|sweep)$ ]] || { echo "::error::unknown workload '$w'"; exit 1; }; done
+          for t in $SWEEP; do [[ "$t" =~ ^(direct|bnk-rr|bnk-epp|dynamo-frontend)$ ]] || { echo "::error::unknown target '$t'"; exit 1; }; done
+          [[ "$BENCH$SWEEP" != *$'\n'* ]] || { echo "::error::newline in a list"; exit 1; }
       - name: secrets
         env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}
         run: |
@@ -54,29 +64,29 @@ jobs:
           BENCH: "${{ inputs.bench }}"
           SWEEP: "${{ inputs.sweep }}"
           GPU: "${{ inputs.gpu }}"
-          TEARDOWN: "${{ inputs.teardown }}"
           INSTALLER: "${{ vars.BNK_INSTALLER == 'pipeline' && 'pipeline' || 'argocd' }}"
           BUCKET: "${{ vars.TF_STATE_BUCKET }}"
           ADMINS: "${{ vars.EKS_ADMIN_ROLE_ARNS }}"
           BOUNDARY: "${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}"
+          GPU_MARK: "${{ runner.temp }}/gpu-on"
           FAR_PULL_JSON: "${{ runner.temp }}/far.json"
           BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"
           IMAGE: "${{ needs.image.outputs.ref }}"
           REPO: "${{ github.server_url }}/${{ github.repository }}.git"
           REV: "${{ github.sha }}"
         run: |
-          printf '%s' "$F" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' && [ -f "$F" ] || { echo "::error::not a cluster file"; exit 1; }
-          for v in "$BENCH" "$SWEEP"; do printf '%s' "$v" | grep -qxE '[a-z0-9 -]*' || { echo "::error::bad bench/sweep list"; exit 1; }; done
           args=(--cluster "$F" --state-bucket "$BUCKET" --installer "$INSTALLER" --bench "$BENCH" --sweep "$SWEEP")
           [ "$GPU" = true ] || args+=(--no-gpu)
-          [ "$TEARDOWN" = true ] && args+=(--teardown)
           ci/e2e.sh "${args[@]}"
       - name: GPU backstop
         # A cancelled or timed-out job can kill ci/e2e.sh before its EXIT trap turns the GPUs off.
         # Delete any GPU node group directly; the next terraform plan drops it from state.
-        if: always()
-        env: {F: "${{ inputs.cluster }}"}
+        # Acts only when this run switched the GPUs on (marker from ci/e2e.sh) and git does not want them.
+        if: always() && steps.validate.outcome == 'success'
+        env: {F: "${{ inputs.cluster }}", GPU_MARK: "${{ runner.temp }}/gpu-on"}
         run: |
+          [ -f "$GPU_MARK" ] || { echo "GPUs were not left on by this run"; exit 0; }
+          [ "$(yq -r '.aws.gpu_nodes.enabled // false' "$F")" != true ] || { echo "git wants GPU nodes: leaving them"; exit 0; }
           n="$(yq -r .name "$F")"; r="$(yq -r .aws.region "$F")"
           aws eks describe-cluster --name "$n" --region "$r" >/dev/null 2>&1 || exit 0
           for g in $(aws eks list-nodegroups --cluster-name "$n" --region "$r" --query 'nodegroups[?contains(@, `-gpu-`)]' --output text); do
@@ -88,3 +98,23 @@ jobs:
       - name: wipe secrets
         if: always()
         run: rm -f "$RUNNER_TEMP/far.json" "$RUNNER_TEMP/license.jwt"
+  teardown:
+    # Same gate as destroy.yml: its own protected environment plus the typed cluster name.
+    needs: [e2e]
+    if: always() && inputs.teardown && needs.e2e.result != 'skipped'
+    runs-on: ubuntu-24.04
+    environment: bnk-eks-destroy
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: "1.16.1", terraform_wrapper: false}
+      - uses: azure/setup-kubectl@v4
+        with: {version: v1.35.0}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 7200}
+      - env: {F: "${{ inputs.cluster }}", C: "${{ inputs.confirm }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+        run: |
+          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
+          [ "$(yq -r .name "$F")" = "$C" ] || { echo "::error::confirm does not match the cluster name"; exit 1; }
+          scripts/teardown.sh --cluster "$F" --state-bucket "$BUCKET" --yes
