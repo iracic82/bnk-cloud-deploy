@@ -5,8 +5,18 @@ healed=0
 # cwc: started during a network blip, Ready but never processes the License
 if kubectl -n f5-cne-core get pods -l app=cwc -o json | jq -e '.items[] | select((.status.containerStatuses // [] | map(.restartCount) | add // 0) >= 3 and ([.status.conditions[]? | select(.type=="Ready" and .status!="True")] | length > 0))' >/dev/null; then
   kubectl -n f5-cne-core delete pod -l app=cwc --wait=false >/dev/null; healed=1; ok "heal cwc: restarted"; fi
-# dssm probes: strict TLS probe fails against the self-signed chain
-if kubectl -n f5-cne-system get cm f5-dssm -o json 2>/dev/null | jq -e '.data | to_entries[] | select(.value | test(" --tls ") and (test("--tls --insecure") | not))' >/dev/null; then
+# dssm probes: strict TLS probe fails against the self-signed chain. Detect the failure, not the config:
+# the lifecycle operator rewrites cm f5-dssm to the strict form on every reconcile, and on a healthy
+# cluster the strict probe passes, so "cm looks strict" fired on every install and restarted all six
+# dSSM pods at once (e2e runs 1-3, 2026-12-28). Act only when dSSM is down and a pod older than
+# 3 min (past normal startup) is still unready.
+dssm_failing() {
+  cond -n f5-cne-system cneinstance "$CLUSTER-bnk" | grep -qx 'DSSMAvailable=True' && return 1
+  kubectl -n f5-cne-system get pods -l 'app in (f5-dssm-db,f5-dssm-sentinel)' -o json | jq -e '[.items[]
+    | select((now - (.metadata.creationTimestamp | fromdate)) > 180)
+    | select([.status.conditions[]? | select(.type=="Ready" and .status!="True")] | length > 0)] | length > 0' >/dev/null
+}
+if dssm_failing && kubectl -n f5-cne-system get cm f5-dssm -o json 2>/dev/null | jq -e '.data | to_entries[] | select(.value | test(" --tls ") and (test("--tls --insecure") | not))' >/dev/null; then
   kubectl -n f5-cne-system get cm f5-dssm -o json | jq '.data |= with_entries(.value |= gsub(" --tls "; " --tls --insecure "))' | kubectl apply -f - >/dev/null
   kubectl -n f5-cne-system delete pod -l 'app in (f5-dssm-db,f5-dssm-sentinel)' --wait=false >/dev/null; healed=1; ok "heal dssm-probe: --insecure on probes"; fi
 # pod-manager: missing gRPC client cert mount
