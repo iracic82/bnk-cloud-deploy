@@ -53,7 +53,8 @@ jobs:
           echo "clusters=$(printf '%s\n' $list | jq -R . | jq -sc 'map(select(length>0))')" >> "$GITHUB_OUTPUT"
   deploy:
     needs: [targets, image]
-    if: always() && needs.targets.result == 'success' && needs.targets.outputs.clusters != '[]' && needs.image.result != 'failure'
+    # !cancelled(), not always(): an always() job ignores Cancel (GitHub docs, workflow cancellation).
+    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.targets.outputs.clusters != '[]' && needs.image.result != 'failure' }}
     strategy: {fail-fast: false, max-parallel: 1, matrix: {cluster: "${{ fromJson(needs.targets.outputs.clusters) }}"}}
     runs-on: ubuntu-24.04
     environment: bnk-eks

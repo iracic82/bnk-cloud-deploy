@@ -39,7 +39,8 @@ jobs:
           echo "ref=$REPO_URL@$digest" >> "$GITHUB_OUTPUT"
   e2e:
     needs: [image]
-    if: always() && needs.image.result != 'failure'
+    # !cancelled(), not always(): an always() job ignores Cancel (GitHub docs, workflow cancellation).
+    if: ${{ !cancelled() && needs.image.result != 'failure' }}
     runs-on: ubuntu-24.04
     environment: bnk-eks
     timeout-minutes: 240
@@ -108,7 +109,8 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/far.json" "$RUNNER_TEMP/license.jwt"
   teardown:
-    # Same gate as destroy.yml: its own protected environment plus the typed cluster name.
+    # Same gate as destroy.yml: its own protected environment plus the typed cluster name. always() on
+    # purpose: it must run after a cancelled e2e, and must not be cancelled half way through a destroy.
     needs: [e2e]
     if: always() && inputs.teardown && needs.e2e.result != 'skipped'
     runs-on: ubuntu-24.04
