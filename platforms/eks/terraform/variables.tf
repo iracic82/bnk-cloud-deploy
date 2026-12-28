@@ -15,6 +15,16 @@ variable "permissions_boundary_arn" {
   description = "Boundary every IAM role here must carry (infra/bootstrap output). Required when the pipeline's apply role creates the stack."
 }
 
+variable "gpu_override" {
+  type        = string
+  default     = ""
+  description = "\"\" follows gpu_nodes.enabled in the cluster file; \"on\"/\"off\" force it for one run (the e2e window). The next plain apply returns to git."
+  validation {
+    condition     = contains(["", "on", "off"], var.gpu_override)
+    error_message = "gpu_override must be \"\", \"on\" or \"off\"."
+  }
+}
+
 locals {
   c   = yamldecode(file(var.cluster_file))
   aws = local.c.aws
@@ -34,7 +44,8 @@ locals {
   dual          = try(local.aws.tmm.internal_interface, false)
 
 
-  gpu = try(local.aws.gpu_nodes, { enabled = false })
+  gpu = merge(try(local.aws.gpu_nodes, { enabled = false }),
+  var.gpu_override == "" ? {} : { enabled = var.gpu_override == "on" })
 
   # API endpoint: private by default. A public endpoint needs explicit CIDRs; 0.0.0.0/0 needs an
   # explicit acknowledgement (GitHub-hosted runners have no fixed egress IP: prefer a self-hosted

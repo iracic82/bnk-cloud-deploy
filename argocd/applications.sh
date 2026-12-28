@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Bootstrap Argo CD on a cluster (once) and register its Applications. Idempotent.
-#   argocd/applications.sh --cluster clusters/bnk-eks-lab.yaml --repo https://github.com/<o>/<r>.git --revision main --image <ref@digest>
+#   argocd/applications.sh --cluster clusters/bnk-eks-lab.yaml --repo https://github.com/<o>/<r>.git --revision main --image <ref@digest> [--wait]
+# --wait: block until the install Job has synced and is healthy (up to 60 min); exit 1 with its logs otherwise.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"; source "$ROOT/installer/lib/common.sh"; DRY_RUN=0
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; source "$ROOT/installer/lib/common.sh"; DRY_RUN=0; WAIT=0
 while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --repo) REPO=$2; shift 2;;
-  --revision) REV=$2; shift 2;; --image) IMAGE=$2; shift 2;; *) echo "unknown $1"; exit 2;; esac; done
+  --revision) REV=$2; shift 2;; --image) IMAGE=$2; shift 2;; --wait) WAIT=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
 CLUSTER="$(yq -r .name "$CLUSTER_FILE")"; REGION="$(yq -r .aws.region "$CLUSTER_FILE")"
 assert_cluster "$CLUSTER" "$REGION"
 FACTS="$(aws ssm get-parameter --region "$REGION" --name "/bnk-cloud-deploy/$CLUSTER/facts" --query Parameter.Value --output text)"
@@ -38,3 +39,11 @@ spec:
     retry: {limit: 2, backoff: {duration: 2m}}
 YAML
 ok "Application bnk-$CLUSTER -> $REPO@$REV (installer $IMAGE)"
+[[ "$WAIT" == 1 ]] || exit 0
+kubectl -n argocd annotate application "bnk-$CLUSTER" argocd.argoproj.io/refresh=hard --overwrite >/dev/null
+for _ in $(seq 1 120); do
+  st="$(kubectl -n argocd get application "bnk-$CLUSTER" -o jsonpath='{.status.operationState.phase}/{.status.sync.status}/{.status.health.status}')"
+  echo "$st"; case "$st" in Succeeded/Synced/Healthy) ok "bnk-$CLUSTER synced and healthy"; exit 0;; Failed/*|Error/*) break;; esac; sleep 30
+done
+kubectl -n bnk-system logs -l job-name --tail=200 --prefix || true
+exit 1
