@@ -3,12 +3,7 @@
 for ns in cert-manager f5-cne-core f5-cne-system f5-utils bnk-system; do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kapply
 done
-auth="$(printf '_json_key_base64:%s' "$(tr -d '[:space:]' < "$FAR_PULL_JSON")" | base64 -w0)"
-dcj="$(printf '{"auths":{"repo.f5.com":{"auth":"%s"}}}' "$auth")"
-for ns in f5-cne-core f5-cne-system f5-utils default; do
-  kubectl -n "$ns" create secret generic far-secret --type=kubernetes.io/dockerconfigjson \
-    --from-literal=.dockerconfigjson="$dcj" --dry-run=client -o yaml | kapply
-done
+for ns in f5-cne-core f5-cne-system f5-utils default; do far_secret "$ns"; done
 ok "namespaces and far-secret"
 
 CM_VER="$(rel .prerequisites.cert_manager)"

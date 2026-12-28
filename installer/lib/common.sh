@@ -11,22 +11,56 @@ plan() { [[ "$DRY_RUN" == "1" ]]; }
 retry() { local n=$1 s=$2 i; shift 2; for ((i=1; i<=n; i++)); do "$@" && return 0; sleep "$s"; done; return 1; }
 
 # apply YAML from stdin; server-side dry run in plan mode
+# Plan mode asks the API server (schema, admission, RBAC). On a fresh cluster an object can depend on
+# something this same plan creates first (its namespace, or a CRD from a Helm chart): only that case
+# falls back to a client-side check, and says so. Any other server error fails the plan.
 kapply() {
-  if plan; then kubectl apply --dry-run=server -f - >/dev/null; else kubectl apply -f - >/dev/null; fi
+  if ! plan; then kubectl apply -f - >/dev/null; return; fi
+  local y err; y="$(cat)"
+  err="$(kubectl apply --dry-run=server -f - 2>&1 >/dev/null <<<"$y")" && return 0
+  if grep -qE 'no matches for kind|ensure CRDs are installed' <<<"$err"; then
+    # even a client dry run needs the CRD for the mapping: all that can be checked is the YAML itself
+    yq -e '.kind and .apiVersion and .metadata.name' >/dev/null <<<"$y" || { echo "$err" >&2; return 1; }
+    info "  (YAML only: $(yq -N '.kind' <<<"$y" | sort -u | tr '\n' ' ')comes from a CRD a chart installs later in this plan)"; return 0
+  fi
+  if grep -qE 'namespaces? "[^"]+" not found' <<<"$err"; then
+    kubectl apply --dry-run=client -f - >/dev/null <<<"$y" || return 1
+    info "  (checked offline: its namespace is created earlier in this plan)"; return 0
+  fi
+  echo "$err" >&2; return 1
 }
-kapply_retry() { local y; y="$(cat)"; retry 30 10 kapply <<<"$y"; }
+# Each attempt gets the manifest again (a here-string on retry would feed only the first attempt).
+# A plan never retries: the server's answer will not change while nothing is being installed.
+_kapply_doc() { kapply <<<"$1"; }
+kapply_retry() { local y; y="$(cat)"; if plan; then _kapply_doc "$y"; else retry 30 10 _kapply_doc "$y"; fi; }
 
 # render <template> : substitute only ${UPPER_CASE} names that are exported, leave everything else
 render() { envsubst "$(env | sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/${\1}/p' | tr '\n' ' ')" < "$1"; }
 
-wait_crd() { retry "${2:-36}" 5 kubectl get crd "$1" >/dev/null 2>&1 || die "CRD $1 never appeared"; }
-wait_rollout() { kubectl -n "$1" rollout status "$2" --timeout="${3:-600s}" >/dev/null || die "$1/$2 did not become ready"; }
+# In plan mode nothing is being installed, so waiting cannot help: check once, report, carry on.
+wait_crd() {
+  if plan; then kubectl get crd "$1" >/dev/null 2>&1 || info "  (would wait for CRD $1)"; return 0; fi
+  retry "${2:-36}" 5 kubectl get crd "$1" >/dev/null 2>&1 || die "CRD $1 never appeared"
+}
+wait_rollout() {
+  if plan; then kubectl -n "$1" get "$2" >/dev/null 2>&1 || info "  (would wait for $1/$2)"; return 0; fi
+  kubectl -n "$1" rollout status "$2" --timeout="${3:-600s}" >/dev/null || die "$1/$2 did not become ready"
+}
 cond() { kubectl get "$@" -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}' 2>/dev/null; }
 wait_cond() { # wait_cond <type> <timeout-s> <kubectl get args...>
   local t=$1 to=$2 i; shift 2
+  if plan; then cond "$@" | grep -qx "$t=True" || info "  (would wait for $t on $*)"; return 0; fi
   for ((i=0; i<to; i+=10)); do cond "$@" | grep -qx "$t=True" && return 0; sleep 10; done; return 1
 }
 
 fact() { jq -r "$1" <<<"$FACTS"; }
 rel()  { yq -r "$1" "$RELEASE_FILE"; }
 cl()   { yq -r "$1" "$CLUSTER_FILE"; }
+
+# far-secret <namespace>: the F5 Artifact Registry pull secret, built from the key (never copied
+# between namespaces, so any single phase can run on its own)
+far_secret() {
+  local auth; auth="$(printf '_json_key_base64:%s' "$(tr -d '[:space:]' < "$FAR_PULL_JSON")" | base64 -w0)"
+  kubectl -n "$1" create secret generic far-secret --type=kubernetes.io/dockerconfigjson \
+    --from-literal=.dockerconfigjson="$(printf '{"auths":{"repo.f5.com":{"auth":"%s"}}}' "$auth")" --dry-run=client -o yaml | kapply
+}

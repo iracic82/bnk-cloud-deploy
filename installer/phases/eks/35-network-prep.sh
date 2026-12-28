@@ -13,7 +13,6 @@ else
 fi
 for ns in $(cl '.inference.epp_namespaces // [] | .[]'); do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kapply
-  kubectl -n default get secret far-secret -o json | jq 'del(.metadata.namespace,.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.managedFields)' \
-    | kubectl -n "$ns" apply -f - >/dev/null
+  far_secret "$ns"
   ok "endpoint-picker namespace $ns with far-secret (the F5 EPP image comes from F5's registry)"
 done

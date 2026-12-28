@@ -8,7 +8,7 @@ plan && { yq 'select(.kind == "Infra")' <<<"$doc" | kapply_retry; ok "plan: Gate
 wait_cond Accepted 180 gatewayclass "$CLUSTER-gatewayclass" || die "GatewayClass not Accepted (the controller reconciles Infra only after this)"
 yq 'select(.kind == "Infra")' <<<"$doc" | kapply_retry || die "Infra rejected"
 wait_cond Programmed 300 -n f5-cne-system infra infra || die "Infra not Programmed: kubectl -n f5-cne-system describe infra infra"
-selfip="$(kubectl get ipams.fic.f5.com -A -o json 2>/dev/null | jq -r '[.items[] | select(.metadata.name | test("ext-vlan-infra")) | .status.IPStatus[]?.ip | select(. != null and . != "")][0] // ""')"
+selfip="$(kubectl get ipams.fic.f5.com -A -o json 2>/dev/null | jq -r '[.items[] | select(.metadata.name | test("ext-vlan-infra")) | .status.IPStatus[]?.ip | select(. != null and . != "")][0] // ""' || true)"
 [[ -n "$selfip" ]] || die "F5 IPAM allocated no self IP for ext-vlan-infra"
 if aws ec2 describe-network-interfaces --region "$AWS_REGION" --network-interface-ids "$EXT_ENI" \
      --query 'NetworkInterfaces[0].PrivateIpAddresses[].PrivateIpAddress' --output text | tr '\t' '\n' | grep -qx "$selfip"; then

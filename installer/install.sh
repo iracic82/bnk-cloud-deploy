@@ -10,7 +10,9 @@
 # component version, generated from F5's manifest. Nothing is pinned in this code.
 # Secrets come from the environment only: FAR_PULL_JSON (path), BNK_LICENSE_JWT or BNK_LICENSE_FILE.
 # AWS: ambient credentials (GitHub OIDC, IRSA in the Argo CD hook Job, or an exported SSO session).
-set -euo pipefail
+set -Eeuo pipefail
+# No phase may die silently: name the file, line and command that failed.
+trap 'printf "  ✗ failed: %s:%s: %s\n" "${BASH_SOURCE[0]#"$ROOT"/}" "$LINENO" "$BASH_COMMAND" >&2' ERR
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLUSTER_FILE=""; ONLY=""; DRY_RUN=0; LIST=0
 while [[ $# -gt 0 ]]; do case "$1" in
