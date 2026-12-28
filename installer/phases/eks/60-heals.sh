@@ -27,4 +27,4 @@ if kubectl -n f5-cne-core get cm f5-toda-fluentd-custom >/dev/null 2>&1 && \
 if ! kubectl -n f5-cne-system get sa f5-cne-controller -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' | grep -q arn:; then
   # shellcheck disable=SC1091
   source "$ROOT/installer/phases/eks/45-identity.sh"; healed=1; fi
-[[ "$healed" == "0" ]] && ok "no known failure detected"
+if [[ "$healed" == "0" ]]; then ok "no known failure detected"; fi

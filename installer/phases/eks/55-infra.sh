@@ -14,6 +14,6 @@ if aws ec2 describe-network-interfaces --region "$AWS_REGION" --network-interfac
      --query 'NetworkInterfaces[0].PrivateIpAddresses[].PrivateIpAddress' --output text | tr '\t' '\n' | grep -qx "$selfip"; then
   ok "self IP $selfip already on $EXT_ENI"
 else
-  aws ec2 assign-private-ip-addresses --region "$AWS_REGION" --network-interface-id "$EXT_ENI" --private-ip-addresses "$selfip"
+  aws ec2 assign-private-ip-addresses --region "$AWS_REGION" --network-interface-id "$EXT_ENI" --private-ip-addresses "$selfip" >/dev/null
   ok "self IP $selfip put on $EXT_ENI (AWS only delivers traffic for addresses the ENI owns)"
 fi
