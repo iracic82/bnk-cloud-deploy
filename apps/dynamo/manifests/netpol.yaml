@@ -2,6 +2,11 @@
 # hashes: only F5's endpoint picker and Dynamo's frontend may subscribe. Every other port stays open
 # (the OpenAI API on :8000 must stay reachable from TMM and the bench client), expressed as ranges
 # around the two event ports because a NetworkPolicy cannot say "all ports except".
+# OPEN (security review 2026-12-28): replace the open ranges with an allowlist (:8000 from anywhere,
+# everything else only from the picker and the frontend). Blocked on two facts that need live GPU
+# workers: the Dynamo frontend -> worker request-plane port, and whether kubelet's gRPC probes to
+# :30001 still pass under VPC CNI enforcement. Verify both (ss on a worker, frontend + picker paths,
+# probes) in the next GPU window before tightening; a guess here breaks the frontend path or the probes.
 # Needs a CNI that enforces NetworkPolicy (EKS: VPC CNI enableNetworkPolicy, set by Terraform).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
