@@ -74,8 +74,11 @@ ok "DGD vllm-agg: $WORKERS worker(s), block size $BLOCK_SIZE, KV events :20080 r
 render "$M/inference.yaml" | kapply_retry
 ok "InferencePool + F5EPP, VIPs $VIP_EPP (picker) and $VIP_FRONTEND (Dynamo frontend)"
 render "$M/bench-targets.yaml" | kapply_retry
-kubectl -n "$NS" delete networkpolicy worker-kv-events --ignore-not-found >/dev/null 2>&1 || plan  # renamed: worker-ingress
 render "$M/netpol.yaml" | kapply_retry
+# Then retire the pre-allowlist policy (renamed worker-kv-events -> worker-ingress). Policies are additive,
+# so the overlap is safe; deleting first would leave the KV ports open for a moment, and a plan never deletes.
+if plan; then info "  (would delete networkpolicy worker-kv-events if present)"
+else kubectl -n "$NS" delete networkpolicy worker-kv-events --ignore-not-found >/dev/null; fi
 ok "NetworkPolicy worker-ingress: :8000 for all, every other port only from the picker and the Dynamo frontend"
 ok "benchmark targets: Service vllm-worker-direct (no BNK), VIP $VIP_RR (BNK round robin)"
 plan && { echo "done"; exit 0; }
