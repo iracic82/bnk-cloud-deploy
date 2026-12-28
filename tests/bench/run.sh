@@ -39,7 +39,11 @@ run_one() { # $1 = suffix, rest = aiperf args
   local suffix=$1; shift
   local id; id="$(date -u +%Y%m%dT%H%M%SZ)-$TARGET-$WORKLOAD$suffix"
   local job; job="aiperf-$(echo "$id" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-' '-' | cut -c1-55 | sed 's/-*$//')"
-  local cmd=(aiperf profile --model "$MODEL" --url "$URL" "${COMMON[@]}" "$@" --artifact-dir /out)
+  # Own seed per (target, workload, concurrency): reruns repeat their prompts, but no run can hit
+  # prefixes another run left in the cache. One shared seed made prefix-hit rates rise with run
+  # order instead of routing (EKS matrix, 2026-12-28).
+  local seed; seed=$(( $(cksum <<<"$TARGET/$WORKLOAD$suffix" | cut -d' ' -f1) % 1000000 ))
+  local cmd=(aiperf profile --model "$MODEL" --url "$URL" "${COMMON[@]}" "$@" --random-seed "$seed" --artifact-dir /out)
   [[ ${#urls[@]} -gt 0 ]] && cmd+=(--server-metrics "${urls[@]}")
   [[ -n "$GPU" ]] && cmd+=(--gpu-telemetry "$GPU")
   local q; q=$(printf '%q ' "${cmd[@]}")

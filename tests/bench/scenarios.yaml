@@ -19,7 +19,7 @@ workloads:
            --output-tokens-mean, "64", --output-tokens-stddev, "0"]
 
 common_args: [--endpoint-type, chat, --streaming, --extra-inputs, "ignore_eos:true",
-              --random-seed, "42", --warmup-request-count, "4"]
+              --warmup-request-count, "4"]   # seed: per run, see run.sh
 
 thresholds:                    # reconcile.py fails the run when one is exceeded
   output_tokens_diff_pct: 1.0  # client-counted vs server generation_tokens
