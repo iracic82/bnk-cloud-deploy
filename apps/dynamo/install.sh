@@ -68,7 +68,7 @@ plan && { echo "done"; exit 0; }
 
 # 4. ready: every worker serving, both gateways programmed, one real completion through each VIP
 for _ in $(seq 90); do
-  r="$(kubectl -n "$NS" get pods -l nvidia.com/dynamo-component-type=worker -o json | jq '[.items[] | select(.status.containerStatuses // [] | all(.ready))] | length')"
+  r="$(kubectl -n "$NS" get pods -l nvidia.com/dynamo-component-type=worker -o json | jq '[.items[] | select(.status.phase == "Running" and ((.status.containerStatuses // []) | length > 0 and all(.ready)))] | length')"  # all() of [] is true: a Pending pod would count
   [[ "$r" -ge "$WORKERS" ]] && break; sleep 20; done
 [[ "$r" -ge "$WORKERS" ]] || die "$r of $WORKERS workers ready after 30 min"
 ok "$r worker(s) ready"

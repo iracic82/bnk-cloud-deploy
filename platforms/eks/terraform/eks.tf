@@ -35,14 +35,15 @@ locals {
 
   tmm_group = {
     tmm = {
-      name                         = "${local.name}-tmm"
-      ami_type                     = "AL2023_x86_64_STANDARD"
-      instance_types               = [local.aws.tmm_node.instance_type]
-      subnet_ids                   = [module.vpc.private_subnets[0]] # same AZ as the TMM ENIs
-      min_size                     = 1
-      max_size                     = 1
-      desired_size                 = 1
-      disk_size                    = 100
+      name           = "${local.name}-tmm"
+      ami_type       = "AL2023_x86_64_STANDARD"
+      instance_types = [local.aws.tmm_node.instance_type]
+      subnet_ids     = [module.vpc.private_subnets[0]] # same AZ as the TMM ENIs
+      min_size       = 1
+      max_size       = 1
+      desired_size   = 1
+      # root volume: AMI default (20 GiB). disk_size would be ignored (see the gpu group); resizing
+      # rolls these nodes, and for the TMM node that means a new ENI attachment (tests/tf-guard.sh).
       iam_role_name                = "${local.name}-tmm-node"
       iam_role_use_name_prefix     = false
       iam_role_additional_policies = { tmm_routes = aws_iam_policy.tmm_routes.arn }
@@ -54,14 +55,15 @@ locals {
 
   system_group = {
     system = {
-      name                          = "${local.name}-system"
-      ami_type                      = "AL2023_x86_64_STANDARD"
-      instance_types                = [local.aws.system_nodes.instance_type]
-      subnet_ids                    = module.vpc.private_subnets
-      min_size                      = local.aws.system_nodes.count
-      max_size                      = local.aws.system_nodes.count + 1
-      desired_size                  = local.aws.system_nodes.count
-      disk_size                     = 100
+      name           = "${local.name}-system"
+      ami_type       = "AL2023_x86_64_STANDARD"
+      instance_types = [local.aws.system_nodes.instance_type]
+      subnet_ids     = module.vpc.private_subnets
+      min_size       = local.aws.system_nodes.count
+      max_size       = local.aws.system_nodes.count + 1
+      desired_size   = local.aws.system_nodes.count
+      # root volume: AMI default (20 GiB). disk_size would be ignored (see the gpu group); resizing
+      # rolls these nodes, and for the TMM node that means a new ENI attachment (tests/tf-guard.sh).
       iam_role_name                 = "${local.name}-system-node"
       iam_role_use_name_prefix      = false
       iam_role_permissions_boundary = var.permissions_boundary_arn
@@ -79,12 +81,14 @@ locals {
       # Several types: EC2 launches whichever has capacity (g6.xlarge ran out in us-east-1b on
       # 2026-12-28). One AZ, chosen in the cluster file: capacity is per AZ, and the TMM's AZ keeps
       # picker <-> worker traffic in-AZ.
-      instance_types                = try(local.gpu.instance_types, [local.gpu.instance_type])
-      subnet_ids                    = [for i, az in local.aws.azs : module.vpc.private_subnets[i] if contains(try(local.gpu.azs, local.aws.azs), az)]
-      min_size                      = local.gpu.count
-      max_size                      = local.gpu.count
-      desired_size                  = local.gpu.count
-      disk_size                     = 150 # model weights + images
+      instance_types = try(local.gpu.instance_types, [local.gpu.instance_type])
+      subnet_ids     = [for i, az in local.aws.azs : module.vpc.private_subnets[i] if contains(try(local.gpu.azs, local.aws.azs), az)]
+      min_size       = local.gpu.count
+      max_size       = local.gpu.count
+      desired_size   = local.gpu.count
+      # disk_size is ignored with the module's own launch template (its docs: "Only valid when
+      # use_custom_launch_template = false"): the root volume is set here. 150 GiB: vLLM image + weights.
+      block_device_mappings         = { xvda = { device_name = "/dev/xvda", ebs = { volume_size = 150, volume_type = "gp3", encrypted = true, delete_on_termination = true } } }
       iam_role_name                 = "${local.name}-gpu-node"
       iam_role_use_name_prefix      = false
       iam_role_permissions_boundary = var.permissions_boundary_arn
