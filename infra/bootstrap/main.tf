@@ -165,10 +165,24 @@ data "aws_iam_policy_document" "apply" {
     sid = "Platform"
     actions = [
       "ec2:*", "eks:*", "autoscaling:*", "elasticloadbalancing:*",
-      "logs:*", "kms:*", "ssm:GetParameter", "ssm:GetParameters",
-      "sts:GetCallerIdentity",
+      "logs:*", "kms:*", "ssm:GetParameter", "ssm:GetParameters", "ssm:DescribeParameters",
+      "sts:GetCallerIdentity", "ecr:GetAuthorizationToken",
     ]
     resources = ["*"]
+  }
+  # The facts parameter each cluster stack writes (platforms/eks/terraform/facts.tf)
+  statement {
+    sid = "ClusterFacts"
+    actions = ["ssm:PutParameter", "ssm:DeleteParameter", "ssm:AddTagsToResource", "ssm:RemoveTagsFromResource",
+    "ssm:ListTagsForResource", "ssm:GetParameterHistory"]
+    resources = ["arn:${local.arn}:ssm:${var.region}:${local.account}:parameter/bnk-cloud-deploy/*"]
+  }
+  # The installer runner image (Argo CD mode): EKS nodes pull it with their own ECR read access
+  statement {
+    sid = "PushRunnerImage"
+    actions = ["ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
+    "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:GetDownloadUrlForLayer"]
+    resources = [aws_ecr_repository.runner.arn]
   }
   # Roles the stacks create must carry the boundary, and nobody can take it off: the apply role can
   # create roles for EKS, nodes and IRSA, but never one with more power than the boundary.
@@ -253,3 +267,18 @@ resource "aws_iam_policy" "boundary" {
 }
 
 output "permissions_boundary_arn" { value = aws_iam_policy.boundary.arn }
+
+# Installer runner image for Argo CD mode. Private like the repo; EKS nodes pull it with the ECR read
+# access their node role already has, so the cluster needs no registry credentials.
+resource "aws_ecr_repository" "runner" {
+  name                 = "bnk-cloud-deploy-runner"
+  image_tag_mutability = "IMMUTABLE"
+  image_scanning_configuration { scan_on_push = true }
+  encryption_configuration { encryption_type = "AES256" }
+}
+
+resource "aws_ecr_lifecycle_policy" "runner" {
+  repository = aws_ecr_repository.runner.name
+  policy = jsonencode({ rules = [{ rulePriority = 1, description = "keep the last 30 images",
+  selection = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 30 }, action = { type = "expire" } }] })
+}

@@ -14,24 +14,27 @@ concurrency: {group: bnk-deploy, cancel-in-progress: false}
 # vars.BNK_INSTALLER picks who installs BNK on the cluster: "argocd" (GitOps, default) or "pipeline".
 jobs:
   image:
-    # The installer runner image for exactly this commit, referenced by digest (Argo CD mode).
+    # The installer runner image for exactly this commit, referenced by digest (Argo CD mode). It goes
+    # to the account's private ECR repo (infra/bootstrap): EKS nodes pull it with their node role, so
+    # the cluster needs no registry credentials. Tags are immutable: a rerun reuses the pushed image.
     if: vars.BNK_INSTALLER != 'pipeline'
     runs-on: ubuntu-24.04
-    permissions: {contents: read, packages: write}
+    environment: bnk-eks
+    permissions: {contents: read, id-token: write}
     outputs: {ref: "${{ steps.ref.outputs.ref }}"}
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
-        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}"}
-      - id: build
-        uses: docker/build-push-action@v6
-        with:
-          push: true
-          tags: "ghcr.io/${{ github.repository }}-runner:${{ github.sha }}"
-          build-args: |
-            KUBECTL=v1.35.0
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
       - id: ref
-        run: echo "ref=ghcr.io/${{ github.repository }}-runner@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+        env: {REPO_URL: "${{ vars.RUNNER_IMAGE_REPO }}", SHA: "${{ github.sha }}"}
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO_URL%%/*}"
+          if ! docker manifest inspect "$REPO_URL:$SHA" >/dev/null 2>&1; then
+            docker build -t "$REPO_URL:$SHA" . && docker push "$REPO_URL:$SHA"
+          fi
+          digest="$(aws ecr describe-images --repository-name "${REPO_URL#*/}" --image-ids imageTag="$SHA" --query 'imageDetails[0].imageDigest' --output text)"
+          echo "ref=$REPO_URL@$digest" >> "$GITHUB_OUTPUT"
   targets:
     runs-on: ubuntu-24.04
     outputs: {clusters: "${{ steps.t.outputs.clusters }}"}
@@ -93,7 +96,8 @@ jobs:
           FAR_PULL_JSON: "${{ runner.temp }}/far.json"
           BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"
           IMAGE: "${{ needs.image.outputs.ref }}"
-          REPO: "${{ github.server_url }}/${{ github.repository }}.git"
+          REPO: "git@github.com:${{ github.repository }}.git"
+          ARGOCD_REPO_SSH_KEY: "${{ secrets.ARGOCD_REPO_SSH_KEY }}"
           REV: "${{ github.sha }}"
         run: argocd/applications.sh --cluster "$F" --image "$IMAGE" --repo "$REPO" --revision "$REV" --wait
       - name: smoke tests

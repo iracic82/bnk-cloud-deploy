@@ -16,11 +16,11 @@ variable "name_prefix" {
 
 variable "apply_environments" {
   type        = list(string)
-  default     = ["bnk-eks"]
-  description = "GitHub environments whose jobs may assume the apply role. Protect them with required reviewers."
+  default     = ["bnk-eks", "bnk-eks-destroy"]
+  description = "GitHub environments whose jobs may assume the apply role (deploy/e2e, and destroy/teardown). Protect them with required reviewers."
 }
 
 variable "tags" {
   type    = map(string)
-  default = { "app.kubernetes.io/part-of" = "bnk-host-deploy" }
+  default = { "app.kubernetes.io/part-of" = "bnk-cloud-deploy" }
 }

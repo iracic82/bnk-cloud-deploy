@@ -13,6 +13,14 @@ helm repo add argo https://argoproj.github.io/argo-helm >/dev/null 2>&1 || true
 helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace --version "$(yq -r .argocd_chart "$ROOT/releases/tools.yaml")" \
   --set configs.params."server\.insecure"=true --wait --timeout 10m >/dev/null
 ok "Argo CD $(yq -r .argocd_chart "$ROOT/releases/tools.yaml") ready"
+# A private repo needs read credentials: a read-only deploy key (ARGOCD_REPO_SSH_KEY) for an SSH URL.
+if [[ -n "${ARGOCD_REPO_SSH_KEY:-}" ]]; then
+  [[ "$REPO" == git@* ]] || die "ARGOCD_REPO_SSH_KEY needs an SSH repo URL (git@github.com:owner/repo.git), got $REPO"
+  kubectl -n argocd create secret generic repo-bnk-cloud-deploy --from-literal=type=git --from-literal=url="$REPO" \
+    --from-literal=sshPrivateKey="$ARGOCD_REPO_SSH_KEY" --dry-run=client -o yaml \
+    | kubectl label --local -f - argocd.argoproj.io/secret-type=repository -o yaml | kubectl apply -f - >/dev/null
+  ok "Argo CD repository credentials for $REPO"
+fi
 kubectl create namespace bnk-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n bnk-system create secret generic bnk-install-secrets --from-file=far.json="$FAR_PULL_JSON" \
   --from-file=license.jwt="$BNK_LICENSE_FILE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
