@@ -259,10 +259,24 @@ resource "aws_iam_policy" "boundary" {
         Effect = "Allow"
         Action = ["ec2:*", "eks:*", "ecr:Get*", "ecr:BatchGet*", "ecr:BatchCheckLayerAvailability", "ecr:Describe*", "ecr:List*",
           "elasticloadbalancing:*", "autoscaling:Describe*", "logs:*", "ssm:GetParameter*", "kms:Decrypt",
-        "kms:CreateGrant", "kms:GenerateDataKey*", "kms:DescribeKey", "sts:AssumeRoleWithWebIdentity", "sts:TagSession"]
+          "kms:CreateGrant", "kms:GenerateDataKey*", "kms:DescribeKey", "sts:AssumeRoleWithWebIdentity", "sts:TagSession",
+          # AmazonEKSWorkerNodePolicy: the node's pod identity agent ("eks-auth" is not covered by "eks:*")
+          "eks-auth:AssumeRoleForPodIdentity",
+          # AmazonEKSClusterPolicy: the cluster role resizes managed node group ASGs
+        "autoscaling:UpdateAutoScalingGroup"]
         Resource = "*"
       },
-      { Sid = "NoIam", Effect = "Deny", Action = ["iam:*", "organizations:*", "account:*"], Resource = "*" },
+      # AmazonEKSClusterPolicy: the first type=LoadBalancer Service creates ELB's service-linked role
+      {
+        Sid       = "ElbServiceLinkedRole", Effect = "Allow", Action = "iam:CreateServiceLinkedRole", Resource = "*"
+        Condition = { StringEquals = { "iam:AWSServiceName" = "elasticloadbalancing.amazonaws.com" } }
+      },
+      # Everything else in IAM stays denied: a missing iam:AWSServiceName matches StringNotEquals.
+      {
+        Sid       = "NoIam", Effect = "Deny", Action = "iam:*", Resource = "*"
+        Condition = { StringNotEquals = { "iam:AWSServiceName" = "elasticloadbalancing.amazonaws.com" } }
+      },
+      { Sid = "NoOrgOrAccount", Effect = "Deny", Action = ["organizations:*", "account:*"], Resource = "*" },
     ]
   })
 }
