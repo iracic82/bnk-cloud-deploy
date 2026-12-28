@@ -10,3 +10,4 @@ yq: v4.47.2
 awscli: 2.44.8
 argocd_chart: 10.20.14
 runner_image: ghcr.io/iracic82/bnk-cloud-deploy-runner
+agnhost_image: registry.k8s.io/e2e-test-images/agnhost:2.53 # NetworkPolicy fence probe in apps/dynamo (agnhost connect)

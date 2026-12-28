@@ -29,6 +29,7 @@ M="$ROOT/apps/dynamo/manifests"
 if [[ "$UNINSTALL" == 1 ]]; then
   # reverse order; the operator must still run while its DGD is deleted (finalizers)
   render "$M/netpol.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
+  kubectl -n "$NS" delete networkpolicy worker-kv-events --ignore-not-found >/dev/null || true   # pre-allowlist name
   render "$M/bench-targets.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/inference.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/dgd.yaml" | kubectl delete --ignore-not-found --wait=true --timeout=300s -f - >/dev/null || true
@@ -73,8 +74,9 @@ ok "DGD vllm-agg: $WORKERS worker(s), block size $BLOCK_SIZE, KV events :20080 r
 render "$M/inference.yaml" | kapply_retry
 ok "InferencePool + F5EPP, VIPs $VIP_EPP (picker) and $VIP_FRONTEND (Dynamo frontend)"
 render "$M/bench-targets.yaml" | kapply_retry
+kubectl -n "$NS" delete networkpolicy worker-kv-events --ignore-not-found >/dev/null 2>&1 || plan  # renamed: worker-ingress
 render "$M/netpol.yaml" | kapply_retry
-ok "NetworkPolicy: KV events :20080/:$REPLAY_PORT only from the picker and the Dynamo frontend"
+ok "NetworkPolicy worker-ingress: :8000 for all, every other port only from the picker and the Dynamo frontend"
 ok "benchmark targets: Service vllm-worker-direct (no BNK), VIP $VIP_RR (BNK round robin)"
 plan && { echo "done"; exit 0; }
 
@@ -93,4 +95,17 @@ for v in "$VIP_EPP" "$VIP_FRONTEND"; do
   grep '^{' <<<"$out" | jq -e '.choices[0].message' >/dev/null 2>&1 || die "no completion through $v: ${out:0:200}"
   ok "completion through $v"
 done
+# 5. the fence: an unlabelled pod reaches :8000 and nothing else
+W_IP="$(kubectl -n "$NS" get pods -l nvidia.com/dynamo-component-type=worker -o jsonpath='{.items[0].status.podIP}')"
+AGNHOST="$(yq -r .agnhost_image "$ROOT/releases/tools.yaml")"
+# agnhost connect: rc 0 once TCP connects, "TIMEOUT" when the policy drops the SYN. (curl telnet:// was
+# tried and is useless here: a connected session also ends in its -m timeout, rc 28 either way.)
+reach() { kubectl -n "$NS" run "fence-$RANDOM" --rm -i --restart=Never --image="$AGNHOST" --command -- \
+  sh -c "/agnhost connect $W_IP:$1 --timeout=5s 2>&1; echo rc=\$?" 2>/dev/null | grep -E 'rc=|TIMEOUT|REFUSED' | tr '\n' ' '; }
+r8000="$(reach 8000)"; r20080="$(reach 20080)"; r30001="$(reach 30001)"
+[[ "$r8000" == *"rc=0"* ]] || die "fence: :8000 not reachable from an unlabelled pod ($r8000)"
+[[ "$r20080" == *TIMEOUT* ]] || die "fence: KV-event :20080 not dropped for an unlabelled pod ($r20080)"
+# :30001 dropped for pods while the workers above turned Ready: kubelet's probes still pass the allowlist
+[[ "$r30001" == *TIMEOUT* ]] || die "fence: health :30001 not dropped for an unlabelled pod ($r30001): allowlist not enforced"
+ok "fence: unlabelled pod reaches :8000, is dropped on :20080 and :30001 (kubelet probes still pass)"
 echo "done"

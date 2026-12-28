@@ -1,25 +1,23 @@
-# The workers' KV-event publishers (vLLM ZMQ :20080, replay :${REPLAY_PORT}) carry prompt-derived block
-# hashes: only F5's endpoint picker and Dynamo's frontend may subscribe. Every other port stays open
-# (the OpenAI API on :8000 must stay reachable from TMM and the bench client), expressed as ranges
-# around the two event ports because a NetworkPolicy cannot say "all ports except".
-# OPEN (security review 2026-12-28): replace the open ranges with an allowlist (:8000 from anywhere,
-# everything else only from the picker and the frontend). Blocked on two facts that need live GPU
-# workers: the Dynamo frontend -> worker request-plane port, and whether kubelet's gRPC probes to
-# :30001 still pass under VPC CNI enforcement. Verify both (ss on a worker, frontend + picker paths,
-# probes) in the next GPU window before tightening; a guess here breaks the frontend path or the probes.
+# Worker ingress allowlist. Facts from live workers (e2e run 5, 2026-12-28, Dynamo 1.8.0 + vLLM 0.32):
+#   - the worker listens on :8000 (OpenAI API), :9090 (runtime sidecar), :20080/:${REPLAY_PORT} (vLLM KV
+#     events, ZMQ; carry prompt-derived block hashes), :30001 (health, gRPC probes) and ~10 high ports
+#     the runtime picks at start; the Dynamo frontend reached a worker on one of those (:44469 there),
+#     so the request plane cannot be allowlisted by port: the frontend is allowed by peer, any port
+#   - the F5 picker connects to :8000 and subscribes to the KV-event ports
+#   - BNK round robin (TMM, SNAT automap source), the direct bench Service and the metrics scrape use :8000
+#   - kubelet probes (:30001) come from the node IP, which the VPC CNI policy agent allows for probes
+#     (AWS re:Post "Troubleshooting Kubernetes network policies: Enforcing policies in Amazon EKS");
+#     apps/dynamo/install.sh proves it each install: workers must turn Ready with this policy applied
+# The stage also checks the fence from an unlabelled pod: :8000 open, :20080 refused.
 # Needs a CNI that enforces NetworkPolicy (EKS: VPC CNI enableNetworkPolicy, set by Terraform).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: worker-kv-events, namespace: ${NS}}
+metadata: {name: worker-ingress, namespace: ${NS}}
 spec:
   podSelector: {matchLabels: {nvidia.com/dynamo-graph-deployment-name: vllm-agg, nvidia.com/dynamo-component-type: worker}}
   policyTypes: [Ingress]
   ingress:
-  - from:
+  - from:   # any port: KV events and the runtime-chosen request-plane ports
     - podSelector: {matchLabels: {app.kubernetes.io/name: f5-epp}}
     - podSelector: {matchLabels: {nvidia.com/dynamo-component-type: frontend}}
-    ports: [{port: 20080}, {port: ${REPLAY_PORT}}]
-  - ports:
-    - {port: 1, endPort: 20079}
-    - {port: 20081, endPort: ${REPLAY_PORT_MINUS}}
-    - {port: ${REPLAY_PORT_PLUS}, endPort: 65535}
+  - ports: [{port: 8000}]
