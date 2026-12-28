@@ -15,9 +15,9 @@ while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --pl
 source "$ROOT/installer/lib/common.sh"
 REL="$ROOT/releases/dynamo/$(cl .dynamo).yaml"; [[ -f "$REL" ]] || die "no release file $REL"
 dy() { yq -r "$1" "$REL"; }
-export CLUSTER NS=dynamo DYNAMO_VERSION MODEL BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND VIP_RR
+export CLUSTER NS=dynamo DYNAMO_VERSION MODEL BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND VIP_RR REPLAY_PORT_MINUS REPLAY_PORT_PLUS
 CLUSTER="$(cl .name)"; DYNAMO_VERSION="$(dy .version)"; MODEL="$(cl .inference.model)"
-BLOCK_SIZE="$(dy .f5epp.block_size)"; REPLAY_PORT="$(dy .f5epp.zmq_replay_port)"; WORKERS="$(cl '.aws.gpu_nodes.count')"
+BLOCK_SIZE="$(dy .f5epp.block_size)"; REPLAY_PORT="$(dy .f5epp.zmq_replay_port)"; REPLAY_PORT_MINUS=$((REPLAY_PORT-1)); REPLAY_PORT_PLUS=$((REPLAY_PORT+1)); WORKERS="$(cl '.aws.gpu_nodes.count')"
 IMG_FRONTEND="$(dy .images.frontend)"; IMG_SIDECAR="$(dy .images.sidecar)"; IMG_VLLM="$(dy .images.vllm)"
 REGION="$(cl .aws.region)"
 assert_cluster "$CLUSTER" "$REGION"
@@ -28,6 +28,7 @@ M="$ROOT/apps/dynamo/manifests"
 
 if [[ "$UNINSTALL" == 1 ]]; then
   # reverse order; the operator must still run while its DGD is deleted (finalizers)
+  render "$M/netpol.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/bench-targets.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/inference.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/dgd.yaml" | kubectl delete --ignore-not-found --wait=true --timeout=300s -f - >/dev/null || true
@@ -66,6 +67,8 @@ ok "DGD vllm-agg: $WORKERS worker(s), block size $BLOCK_SIZE, KV events :20080 r
 render "$M/inference.yaml" | kapply_retry
 ok "InferencePool + F5EPP, VIPs $VIP_EPP (picker) and $VIP_FRONTEND (Dynamo frontend)"
 render "$M/bench-targets.yaml" | kapply_retry
+render "$M/netpol.yaml" | kapply_retry
+ok "NetworkPolicy: KV events :20080/:$REPLAY_PORT only from the picker and the Dynamo frontend"
 ok "benchmark targets: Service vllm-worker-direct (no BNK), VIP $VIP_RR (BNK round robin)"
 plan && { echo "done"; exit 0; }
 

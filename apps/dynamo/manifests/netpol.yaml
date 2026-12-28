@@ -1,0 +1,20 @@
+# The workers' KV-event publishers (vLLM ZMQ :20080, replay :${REPLAY_PORT}) carry prompt-derived block
+# hashes: only F5's endpoint picker and Dynamo's frontend may subscribe. Every other port stays open
+# (the OpenAI API on :8000 must stay reachable from TMM and the bench client), expressed as ranges
+# around the two event ports because a NetworkPolicy cannot say "all ports except".
+# Needs a CNI that enforces NetworkPolicy (EKS: VPC CNI enableNetworkPolicy, set by Terraform).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: worker-kv-events, namespace: ${NS}}
+spec:
+  podSelector: {matchLabels: {nvidia.com/dynamo-graph-deployment-name: vllm-agg, nvidia.com/dynamo-component-type: worker}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: {matchLabels: {app.kubernetes.io/name: f5-epp}}
+    - podSelector: {matchLabels: {nvidia.com/dynamo-component-type: frontend}}
+    ports: [{port: 20080}, {port: ${REPLAY_PORT}}]
+  - ports:
+    - {port: 1, endPort: 20079}
+    - {port: 20081, endPort: ${REPLAY_PORT_MINUS}}
+    - {port: ${REPLAY_PORT_PLUS}, endPort: 65535}

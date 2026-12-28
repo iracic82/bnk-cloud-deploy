@@ -31,6 +31,8 @@ locals {
   # which TMM's ENIs use.
   vpc_cni_config = jsonencode({
     env = { ENABLE_PREFIX_DELEGATION = "true", WARM_PREFIX_TARGET = "1", WARM_ENI_TARGET = "0" }
+    # NetworkPolicy enforcement (add-on schema key, a string): apps/dynamo fences the KV-event ports
+    enableNetworkPolicy = tostring(try(local.c.aws.network_policy, true))
   })
 
   tmm_group = {
