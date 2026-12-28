@@ -23,7 +23,7 @@ spec:
   selector: {matchLabels: {app: iperf3-server}}
   template:
     metadata: {labels: {app: iperf3-server}}
-    spec: {containers: [{name: s, image: $IMG, args: [-s], ports: [{containerPort: 5201}]}]}
+    spec: {affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: bnk-cloud-deploy/role, operator: NotIn, values: [tmm]}]}]}}}, containers: [{name: s, image: $IMG, args: [-s], ports: [{containerPort: 5201}]}]}
 ---
 apiVersion: v1
 kind: Service
@@ -58,10 +58,29 @@ YAML
 fi
 TARGET=${VIA:-iperf3-server.$NS.svc}
 JOB="iperf3-$LABEL-$(date +%s)"
-kubectl -n "$NS" create job "$JOB" --image="$IMG" -- iperf3 -c "$TARGET" -t "$SECS" -P "$STREAMS" -J >/dev/null
+# The client never shares a node with the server (same-node traffic is a veth loopback, not a network
+# baseline), and neither runs on the TMM node (keeps TMM's CPUs for TMM).
+kubectl -n "$NS" apply -f - >/dev/null <<YAML
+apiVersion: batch/v1
+kind: Job
+metadata: {name: $JOB}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution: [{labelSelector: {matchLabels: {app: iperf3-server}}, topologyKey: kubernetes.io/hostname}]
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms: [{matchExpressions: [{key: bnk-cloud-deploy/role, operator: NotIn, values: [tmm]}]}]
+      containers: [{name: iperf3, image: "$IMG", args: [-c, "$TARGET", -t, "$SECS", -P, "$STREAMS", -J]}]
+YAML
 kubectl -n "$NS" wait --for=condition=complete "job/$JOB" --timeout=$((SECS+120))s >/dev/null
 D="$HERE/results/$(date -u +%Y%m%dT%H%M%SZ)-iperf3-$LABEL"; mkdir -p "$D"
 kubectl -n "$NS" logs "job/$JOB" > "$D/iperf3.json"
+echo "client $(kubectl -n "$NS" get pods -l job-name="$JOB" -o jsonpath='{.items[0].spec.nodeName}') -> server $(kubectl -n "$NS" get pods -l app=iperf3-server -o jsonpath='{.items[0].spec.nodeName}') via ${VIA:-pod network}" | tee "$D/placement.txt"
 python3 - "$D/iperf3.json" <<'PY'
 import json,sys
 r=json.load(open(sys.argv[1]))["end"]
