@@ -26,7 +26,8 @@ resource "aws_network_interface" "tmm" {
 # The TMM node group has exactly one instance. Read after the group exists; if AWS replaces the node,
 # the scheduled drift plan shows a missing attachment and the next apply re-attaches.
 data "aws_instances" "tmm" {
-  instance_tags        = { "eks:nodegroup-name" = "${local.name}-tmm" }
+  # node group names carry a generated suffix: read the real name from the module, never rebuild it
+  instance_tags        = { "eks:nodegroup-name" = split(":", module.eks.eks_managed_node_groups["tmm"].node_group_id)[1] }
   instance_state_names = ["running"]
   depends_on           = [module.eks]
 }
