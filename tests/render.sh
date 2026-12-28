@@ -20,4 +20,12 @@ for f in "$ROOT"/clusters/*.yaml; do
   v="$(yq -r .bnk "$f")"; [[ -f "$ROOT/releases/bnk/$v.yaml" ]] || { echo "FAIL $f names BNK $v, no release file"; fail=1; }
   yq -r .name "$f" | grep -qE '^bnk-eks-[a-z0-9-]+$' || { echo "FAIL $f: name must start with bnk-eks-"; fail=1; }
 done
+# What Argo CD builds: every kustomization must build, and every object it emits needs a name
+# (kustomize rejects generateName-only objects; Argo CD then shows only "Unknown" sync).
+for k in "$ROOT"/argocd/*/kustomization.yaml; do
+  d="$(dirname "$k")"
+  if ! out="$(kubectl kustomize "$d" 2>&1)"; then echo "FAIL kustomize build ${d#"$ROOT"/}: $out"; fail=1; continue; fi
+  if yq -e 'select(.metadata.name == null)' >/dev/null 2>&1 <<<"$out"; then echo "FAIL ${d#"$ROOT"/}: object without metadata.name"; fail=1; fi
+  echo "ok  kustomize ${d#"$ROOT"/} ($(yq -N '.kind' <<<"$out" | sort | uniq -c | awk '{print $2"x"$1}' | tr '\n' ' '))"
+done
 exit $fail

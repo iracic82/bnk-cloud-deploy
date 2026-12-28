@@ -3,7 +3,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  generateName: bnk-install-
+  name: bnk-install # fixed: kustomize needs metadata.name; BeforeHookCreation deletes the last run first (Argo CD docs)
   annotations:
     argocd.argoproj.io/hook: Sync
     argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
