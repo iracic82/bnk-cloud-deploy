@@ -67,8 +67,16 @@ far_secret() {
 
 # assert_cluster <name> <region>: the kubeconfig context must point at that EKS cluster, so a stale
 # context can never install into (or delete from) some other cluster.
+# In a pod (Argo CD mode) there is no kubeconfig: the proof is the cluster CA instead. The service
+# account's ca.crt must be the CA EKS reports for <name>, so a Job applied with the wrong cluster file
+# stops here too.
 assert_cluster() {
-  local want have
+  local want have sa="${SA_DIR:-/var/run/secrets/kubernetes.io/serviceaccount}"
+  if [[ -n "${KUBERNETES_SERVICE_HOST:-}" && -r "$sa/ca.crt" ]] && ! kubectl config current-context >/dev/null 2>&1; then
+    want="$(aws eks describe-cluster --name "$1" --region "$2" --query cluster.certificateAuthority.data --output text)" || die "EKS cluster $1 not found in $2"
+    [[ "$(base64 -d <<<"$want" | tr -d ' \r\n')" == "$(tr -d ' \r\n' <"$sa/ca.crt")" ]] || die "this pod runs in a cluster other than $1 ($2): wrong cluster file for this Job"
+    return 0
+  fi
   want="$(aws eks describe-cluster --name "$1" --region "$2" --query cluster.endpoint --output text)" || die "EKS cluster $1 not found in $2"
   have="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
   [[ "${want%/}" == "${have%/}" ]] || die "kubeconfig points at $have, not $1 ($want): run aws eks update-kubeconfig --name $1 --region $2"

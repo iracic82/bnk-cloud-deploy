@@ -85,7 +85,7 @@ resource "aws_iam_role_policy" "cne_controller" {
   })
 }
 
-# The installer (pipeline job or Argo CD hook Job): reads this cluster's facts and puts the
+# The installer (pipeline job or Argo CD hook Job): checks it runs in this cluster, reads its facts and puts the
 # IPAM-allocated self IP on TMM's ENI. Nothing else.
 resource "aws_iam_role" "installer" {
   name                 = "${local.name}-installer"
@@ -100,6 +100,8 @@ resource "aws_iam_role_policy" "installer" {
     Version = "2012-10-17"
     Statement = [
       { Effect = "Allow", Action = ["ssm:GetParameter"], Resource = aws_ssm_parameter.facts.arn },
+      # preflight's assert_cluster: in a pod it matches this cluster's CA (installer/lib/common.sh)
+      { Effect = "Allow", Action = ["eks:DescribeCluster"], Resource = module.eks.cluster_arn },
       { Effect = "Allow", Action = ["ec2:DescribeNetworkInterfaces"], Resource = "*" },
       {
         Effect   = "Allow"
