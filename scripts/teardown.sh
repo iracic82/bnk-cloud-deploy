@@ -10,16 +10,24 @@ while [[ $# -gt 0 ]]; do case "$1" in --cluster) F=$2; shift 2;; --state-bucket)
   --local-state) LOCAL=1; shift;; --yes) YES=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
 [[ "$YES" == 1 ]] || { echo "refusing without --yes"; exit 2; }
 N="$(yq -r .name "$F")"; P="$(yq -r .platform "$F")"; R="$(yq -r .aws.region "$F")"; TF="$ROOT/platforms/$P/terraform"
+API=0  # only ever this cluster's own kubeconfig, never one inherited from the environment
 if aws eks describe-cluster --name "$N" --region "$R" >/dev/null 2>&1; then
   aws eks update-kubeconfig --name "$N" --region "$R" --kubeconfig "/tmp/kc-$N" >/dev/null; export KUBECONFIG="/tmp/kc-$N"
+  # Cluster-side cleanup needs the API. A create that failed early (no nodes, no access entry for this
+  # principal) has nothing in it that owns AWS resources: say so and go straight to Terraform.
+  if kubectl get --raw /readyz --request-timeout=15s >/dev/null 2>&1; then API=1
+  else echo "WARN: no Kubernetes API access to $N: skipping cluster-side cleanup (LoadBalancers/PVCs, if any, block the VPC delete)"; fi
+fi
+if [[ "$API" == 1 ]]; then
   kubectl -n argocd delete applications --all --wait=false 2>/dev/null || true
   for r in gateways.gateway.networking.k8s.io httproutes.gateway.networking.k8s.io infras.gateway.k8s.f5.com \
            gatewayclasses.gateway.networking.k8s.io cneinstances.k8s.f5.com; do
-    kubectl get "$r" -A -o name 2>/dev/null | while read -r o; do
+    # CRD absent (BNK never installed) or no API access: nothing to strip, keep going (pipefail).
+    { kubectl get "$r" -A -o name 2>/dev/null || true; } | while read -r o; do
       kubectl patch "$o" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null 2>&1 || true; done
     kubectl delete "$r" --all -A --wait=false >/dev/null 2>&1 || true
   done
-  kubectl get svc -A -o json | jq -r '.items[] | select(.spec.type=="LoadBalancer") | "\(.metadata.namespace) \(.metadata.name)"' \
+  { kubectl get svc -A -o json || echo '{"items":[]}'; } | jq -r '.items[] | select(.spec.type=="LoadBalancer") | "\(.metadata.namespace) \(.metadata.name)"' \
     | while read -r ns n; do kubectl -n "$ns" delete svc "$n" --wait=true --timeout=120s || true; done
   kubectl delete pvc --all -A --wait=true --timeout=180s >/dev/null 2>&1 || true
   echo "cluster-side objects that own AWS resources removed"

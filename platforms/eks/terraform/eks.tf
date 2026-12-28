@@ -46,12 +46,13 @@ locals {
       desired_size   = 1
       # root volume: AMI default (20 GiB). disk_size would be ignored (see the gpu group); resizing
       # rolls these nodes, and for the TMM node that means a new ENI attachment (tests/tf-guard.sh).
-      iam_role_name                = "${local.name}-tmm-node"
-      iam_role_use_name_prefix     = false
-      iam_role_additional_policies = { tmm_routes = aws_iam_policy.tmm_routes.arn }
-      metadata_options             = { http_endpoint = "enabled", http_tokens = "required", http_put_response_hop_limit = 2 }
-      labels                       = { "bnk-cloud-deploy/role" = "tmm", "app" = "f5-tmm" }
-      cloudinit_pre_nodeadm        = [{ content_type = "text/x-shellscript; charset=\"us-ascii\"", content = local.node_prep }]
+      iam_role_name                 = "${local.name}-tmm-node"
+      iam_role_use_name_prefix      = false
+      iam_role_permissions_boundary = var.permissions_boundary_arn # CI's apply role may only create bounded roles
+      iam_role_additional_policies  = { tmm_routes = aws_iam_policy.tmm_routes.arn }
+      metadata_options              = { http_endpoint = "enabled", http_tokens = "required", http_put_response_hop_limit = 2 }
+      labels                        = { "bnk-cloud-deploy/role" = "tmm", "app" = "f5-tmm" }
+      cloudinit_pre_nodeadm         = [{ content_type = "text/x-shellscript; charset=\"us-ascii\"", content = local.node_prep }]
     }
   }
 
