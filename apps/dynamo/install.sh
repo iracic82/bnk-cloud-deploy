@@ -15,7 +15,7 @@ while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --pl
 source "$ROOT/installer/lib/common.sh"
 REL="$ROOT/releases/dynamo/$(cl .dynamo).yaml"; [[ -f "$REL" ]] || die "no release file $REL"
 dy() { yq -r "$1" "$REL"; }
-export CLUSTER NS=dynamo DYNAMO_VERSION MODEL BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND
+export CLUSTER NS=dynamo DYNAMO_VERSION MODEL BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND VIP_RR
 CLUSTER="$(cl .name)"; DYNAMO_VERSION="$(dy .version)"; MODEL="$(cl .inference.model)"
 BLOCK_SIZE="$(dy .f5epp.block_size)"; REPLAY_PORT="$(dy .f5epp.zmq_replay_port)"; WORKERS="$(cl '.aws.gpu_nodes.count')"
 IMG_FRONTEND="$(dy .images.frontend)"; IMG_SIDECAR="$(dy .images.sidecar)"; IMG_VLLM="$(dy .images.vllm)"
@@ -23,11 +23,12 @@ REGION="$(cl .aws.region)"
 assert_cluster "$CLUSTER" "$REGION"
 FACTS="$(aws ssm get-parameter --region "$REGION" --name "/bnk-cloud-deploy/$CLUSTER/facts" --query Parameter.Value --output text)"
 EXT="$(jq -r .subnets.ext.cidr <<<"$FACTS")"; P="${EXT%.*/*}"
-VIP_EPP="$P.$(cl .inference.vips.epp)"; VIP_FRONTEND="$P.$(cl .inference.vips.frontend)"
+VIP_EPP="$P.$(cl .inference.vips.epp)"; VIP_FRONTEND="$P.$(cl .inference.vips.frontend)"; VIP_RR="$P.$(cl '.inference.vips.rr // 112')"
 M="$ROOT/apps/dynamo/manifests"
 
 if [[ "$UNINSTALL" == 1 ]]; then
   # reverse order; the operator must still run while its DGD is deleted (finalizers)
+  render "$M/bench-targets.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/inference.yaml" | kubectl delete --ignore-not-found -f - >/dev/null || true
   render "$M/dgd.yaml" | kubectl delete --ignore-not-found --wait=true --timeout=300s -f - >/dev/null || true
   helm -n dynamo-system uninstall dynamo-platform --wait >/dev/null 2>&1 || true
@@ -64,6 +65,8 @@ render "$M/dgd.yaml" | kapply_retry
 ok "DGD vllm-agg: $WORKERS worker(s), block size $BLOCK_SIZE, KV events :20080 replay :$REPLAY_PORT"
 render "$M/inference.yaml" | kapply_retry
 ok "InferencePool + F5EPP, VIPs $VIP_EPP (picker) and $VIP_FRONTEND (Dynamo frontend)"
+render "$M/bench-targets.yaml" | kapply_retry
+ok "benchmark targets: Service vllm-worker-direct (no BNK), VIP $VIP_RR (BNK round robin)"
 plan && { echo "done"; exit 0; }
 
 # 4. ready: every worker serving, both gateways programmed, one real completion through each VIP

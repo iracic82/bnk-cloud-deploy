@@ -37,3 +37,4 @@ inference:
   vips:
     epp: 110
     frontend: 111
+    rr: 112
