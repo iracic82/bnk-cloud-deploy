@@ -2,7 +2,8 @@
 
 Cluster `bnk-eks-lab`, us-east-1, EKS 1.35. TMM on one m6i.4xlarge (2 TMM CPUs, 8 GiB, 4 GiB
 hugepages, generic socket driver), two m6i.2xlarge system nodes. GPU window 2x g5.xlarge (A10G),
-Qwen/Qwen3-0.6B, opened 14:45 UTC, GPU nodes deleted at ~17:05 UTC.
+Qwen/Qwen3-0.6B, opened 14:45 UTC, GPU nodes deleted at ~17:05 UTC. End-to-end runs with
+`ci/e2e.sh` from 18:22 UTC (section below); the last one passed every phase.
 
 ## Install
 
@@ -14,7 +15,7 @@ Qwen/Qwen3-0.6B, opened 14:45 UTC, GPU nodes deleted at ~17:05 UTC.
 | second install | nothing recreated, self IP already on the ENI |
 | `tests/smoke.sh` | 8/8: VIP on TMM's ENI through IRSA with the tag-scoped controller policy, 20/20 requests, both pods answered |
 | `apps/dynamo/install.sh` | 2 workers ready, a completion through the picker VIP and the Dynamo frontend VIP |
-| NetworkPolicy on the KV-event ports | 6/6 (picker, frontend allowed; other pods blocked on :20080/:20180, open on :8000) |
+| NetworkPolicy `worker-ingress` (allowlist) | workers stay Ready under it; an unlabelled pod reaches :8000 and is dropped on :20080 and :30001; checked by the Dynamo stage on every install |
 
 ## Benchmarks (AIPerf 0.15.0 in-cluster, reconciled against the workers' own metrics)
 
@@ -31,9 +32,36 @@ Qwen/Qwen3-0.6B, opened 14:45 UTC, GPU nodes deleted at ~17:05 UTC.
   throughput are unchanged on every path up to concurrency 32 (4,400 tok/s).
 - TMM round robin balances per connection: at concurrency 1 every request went to one worker. The
   picker and Dynamo's router split 50/50 from the first request.
-- Prefix-hit rates in this run are not a routing comparison: all runs used one seed, so each run hit
-  prefixes the previous runs left cached (rates rise with run order). Fixed in `ae9a59d`; the EPP vs
-  round-robin prefix comparison needs a re-run.
+- Prefix-hit rates in this table are not a routing comparison: all runs used one seed, so each run
+  hit prefixes the previous runs left cached. Re-run with a seed per run in the e2e section below.
+
+## End to end: `ci/e2e.sh` (infra, BNK, smoke, GPU on, Dynamo, bench, GPU off)
+
+Five runs on the existing cluster, 18:22 to 19:40 UTC. Runs 1 to 4 each stopped on a real defect,
+the GPUs went off by themselves every time (EXIT trap; checked in EC2 after each run), and run 5
+passed every phase: `E2E_RC=0`.
+
+| Run | Stopped at | Cause | Fix |
+|---|---|---|---|
+| 1 | Dynamo | the stage read `gpu_nodes.enabled` from git; the e2e window switches GPUs on with `gpu_override` | gate on GPU nodes in the cluster |
+| 2 | smoke | VIP-on-ENI read once; the controller flapped assign/unassign/assign | poll |
+| 3 | Dynamo | heal `dssm-probe` fired on every install and restarted all six dSSM pods; `65-ready` ignored dSSM | heal on a failing dSSM only; ready needs `DSSMAvailable` |
+| 4 | smoke | after a flap the VIP took 60 to 80 s to reach the ENI (clean create: 13 s); traffic 200 from every node | poll 180 s |
+| 5 | passed | | |
+
+Run 5 benchmarks (same two workers, a separate seed per run, one run per cell, no repeats):
+
+| Path | TTFT added, smoke c1 | TTFT added, prefix c8 | prefix-cache hit | out tok/s, prefix |
+|---|---|---|---|---|
+| direct (kube-proxy) | 0.7 ms | 0.8 ms | 89.7% | 1,446 |
+| BNK round robin | 27.8 ms | 31.4 ms | 89.4% | 1,476 |
+| BNK + F5 EPP | 45.3 ms | 39.0 ms | 92.0% | 1,407 |
+| BNK -> Dynamo frontend | 28.3 ms | 34.6 ms | 89.7% | 1,453 |
+
+- All eight runs reconciled client against server with 0 failed checks.
+- The picker's prefix-aware routing gained about 2.5 points of cache hits over round robin. With two
+  workers and this workload most prefixes end up cached on both, so the gap is small; one run per
+  cell, so treat it as a direction, not a measured difference.
 
 ## iperf3 (L4Route through TMM)
 
@@ -57,3 +85,14 @@ retransmits point at drops. Not traced.
 | readiness check counted Pending pods (`all()` of an empty list) | require phase Running |
 | installer plan mode failed on a fresh cluster; `kapply_retry` fed the manifest only to the first attempt; silent exit under pipefail; heals phase returned 1 | fixed, plus an ERR trap naming file, line and command |
 | a stale kubeconfig context could install into another cluster | `assert_cluster` in the installer, Dynamo stage and Argo CD bootstrap |
+| `deploy.yml` set `F` to the literal string `$F` (since `08fe191`): every deploy step would read a file named `$F` | `F` from the matrix again |
+| `tf_apply` ran under `if` (errexit off): a failing `tf-guard.sh` did not stop the apply (reproduced with stubs) | every command returns explicitly; stale plan removed first |
+
+## Open with F5 (BNK 2.4.3, cne-controller v14.91.12)
+
+- Creating a Gateway sometimes assigns, unassigns and re-assigns its VIP on TMM's ENI within ~3 s; the
+  controller then logs "already owned" and the address reaches the ENI 60 to 80 s later.
+- Deleting the Dynamo frontend Gateway left 10.60.10.111 on TMM's ENI: no unassign was logged for it,
+  while .110 and .112 were released.
+- The lifecycle operator rewrites cm `f5-dssm` to the strict `--tls` probes on every reconcile; on
+  this cluster the strict probe passes, so the old heal was unnecessary and is now gated on failure.
