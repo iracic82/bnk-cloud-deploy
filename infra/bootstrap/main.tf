@@ -109,7 +109,7 @@ resource "aws_iam_role_policy_attachment" "plan_ro" {
 resource "aws_iam_role" "apply" {
   name                 = "bnk-cloud-deploy-gha-apply"
   assume_role_policy   = data.aws_iam_policy_document.trust_apply.json
-  max_session_duration = 7200 # an EKS create + BNK install fits in two hours
+  max_session_duration = 14400 # e2e: EKS create + BNK + GPU window + bench + teardown (e2e.yml asks for 14400)
 }
 
 # state access for both roles (plan also takes the lock: terraform plan locks state)

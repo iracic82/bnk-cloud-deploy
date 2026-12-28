@@ -28,7 +28,9 @@ if [[ "$LOCAL" == 1 ]]; then terraform -chdir="$TF" init -input=false >/dev/null
 else terraform -chdir="$TF" init -input=false -reconfigure -backend-config="bucket=$BUCKET" -backend-config="key=$P/$N.tfstate" -backend-config="region=$R" >/dev/null; fi
 # Node groups Terraform never recorded (an apply interrupted after CreateNodegroup, 2026-12-28) would
 # make the cluster delete fail half way: remove them first.
-known="$(terraform -chdir="$TF" state list 2>/dev/null | grep 'aws_eks_node_group.this' | while read -r a; do
+# Empty or missing state (a run that failed before Terraform created anything) is normal here: under
+# pipefail a grep with no match would end the script silently, so both may come back empty.
+known="$( { terraform -chdir="$TF" state list 2>/dev/null || true; } | { grep 'aws_eks_node_group.this' || true; } | while read -r a; do
   terraform -chdir="$TF" state show -no-color "$a" | awk '$1=="node_group_name"{gsub(/"/,"",$3); print $3}'; done)"
 for ng in $(aws eks list-nodegroups --cluster-name "$N" --region "$R" --query nodegroups --output text 2>/dev/null); do
   grep -qx "$ng" <<<"$known" && continue
