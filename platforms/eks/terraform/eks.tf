@@ -54,40 +54,51 @@ locals {
 
   system_group = {
     system = {
-      name                     = "${local.name}-system"
-      ami_type                 = "AL2023_x86_64_STANDARD"
-      instance_types           = [local.aws.system_nodes.instance_type]
-      subnet_ids               = module.vpc.private_subnets
-      min_size                 = local.aws.system_nodes.count
-      max_size                 = local.aws.system_nodes.count + 1
-      desired_size             = local.aws.system_nodes.count
-      disk_size                = 100
-      iam_role_name            = "${local.name}-system-node"
-      iam_role_use_name_prefix = false
-      metadata_options         = { http_endpoint = "enabled", http_tokens = "required", http_put_response_hop_limit = 2 }
-      labels                   = { "bnk-cloud-deploy/role" = "system" }
-      cloudinit_pre_nodeadm    = [{ content_type = "text/x-shellscript; charset=\"us-ascii\"", content = local.node_prep }]
+      name                          = "${local.name}-system"
+      ami_type                      = "AL2023_x86_64_STANDARD"
+      instance_types                = [local.aws.system_nodes.instance_type]
+      subnet_ids                    = module.vpc.private_subnets
+      min_size                      = local.aws.system_nodes.count
+      max_size                      = local.aws.system_nodes.count + 1
+      desired_size                  = local.aws.system_nodes.count
+      disk_size                     = 100
+      iam_role_name                 = "${local.name}-system-node"
+      iam_role_use_name_prefix      = false
+      iam_role_permissions_boundary = var.permissions_boundary_arn
+      metadata_options              = { http_endpoint = "enabled", http_tokens = "required", http_put_response_hop_limit = 1 }
+      labels                        = { "bnk-cloud-deploy/role" = "system" }
+      cloudinit_pre_nodeadm         = [{ content_type = "text/x-shellscript; charset=\"us-ascii\"", content = local.node_prep }]
     }
   }
 
   # Exists only while gpu_nodes.enabled is true: flip it off in git and the group (and its cost) is gone.
   gpu_group = try(local.gpu.enabled, false) ? {
     gpu = {
-      name                     = "${local.name}-gpu"
-      ami_type                 = "AL2023_x86_64_NVIDIA"
-      instance_types           = [local.gpu.instance_type]
-      subnet_ids               = module.vpc.private_subnets
-      min_size                 = local.gpu.count
-      max_size                 = local.gpu.count
-      desired_size             = local.gpu.count
-      disk_size                = 150 # model weights + images
-      iam_role_name            = "${local.name}-gpu-node"
-      iam_role_use_name_prefix = false
-      metadata_options         = { http_endpoint = "enabled", http_tokens = "required", http_put_response_hop_limit = 2 }
-      labels                   = { "bnk-cloud-deploy/role" = "gpu", "nvidia.com/gpu.present" = "true" }
-      taints                   = { gpu = { key = "nvidia.com/gpu", value = "present", effect = "NO_SCHEDULE" } }
+      name                          = "${local.name}-gpu"
+      ami_type                      = "AL2023_x86_64_NVIDIA"
+      instance_types                = [local.gpu.instance_type]
+      subnet_ids                    = module.vpc.private_subnets
+      min_size                      = local.gpu.count
+      max_size                      = local.gpu.count
+      desired_size                  = local.gpu.count
+      disk_size                     = 150 # model weights + images
+      iam_role_name                 = "${local.name}-gpu-node"
+      iam_role_use_name_prefix      = false
+      iam_role_permissions_boundary = var.permissions_boundary_arn
+      metadata_options              = { http_endpoint = "enabled", http_tokens = "required", http_put_response_hop_limit = 1 }
+      labels                        = { "bnk-cloud-deploy/role" = "gpu", "nvidia.com/gpu.present" = "true" }
+      taints                        = { gpu = { key = "nvidia.com/gpu", value = "present", effect = "NO_SCHEDULE" } }
     }
   } : {}
+}
+
+resource "terraform_data" "api_guard" {
+  lifecycle {
+    precondition {
+      condition     = local.api_open_ok
+      error_message = "api_allowed_cidrs contains 0.0.0.0/0: set aws.api_public_open_ack: true to accept a world-reachable (IAM-authenticated) API endpoint, or list your runner and admin CIDRs."
+    }
+  }
 }
 
 module "eks" {
@@ -97,12 +108,13 @@ module "eks" {
   name               = local.name
   kubernetes_version = local.aws.kubernetes_version
 
-  endpoint_public_access       = true
-  endpoint_public_access_cidrs = try(local.aws.api_allowed_cidrs, ["0.0.0.0/0"])
+  endpoint_public_access       = local.api_public
+  endpoint_public_access_cidrs = local.api_public ? local.api_cidrs : null
   endpoint_private_access      = true
 
-  iam_role_name            = "${local.name}-cluster"
-  iam_role_use_name_prefix = false
+  iam_role_name                 = "${local.name}-cluster"
+  iam_role_use_name_prefix      = false
+  iam_role_permissions_boundary = var.permissions_boundary_arn
 
   enable_cluster_creator_admin_permissions = true
   access_entries = {

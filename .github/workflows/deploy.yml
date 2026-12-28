@@ -46,6 +46,7 @@ jobs:
             list="$IN"
           elif [ "$EV" = workflow_dispatch ]; then list="$(ci/affected.sh --all)"
           else list="$(ci/affected.sh "$BEFORE" "$AFTER")"; fi
+          for c in $list; do printf '%s' "$c" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' || { echo "::error::refusing target '$c'"; exit 1; }; done
           echo "clusters=$(printf '%s\n' $list | jq -R . | jq -sc 'map(select(length>0))')" >> "$GITHUB_OUTPUT"
   deploy:
     needs: [targets, image]
@@ -54,6 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: bnk-eks
     timeout-minutes: 120
+    env: {F: "$F"}   # used as "$F" only: never expanded into a script
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
@@ -65,12 +67,12 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@v4
         with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 7200}
       - name: terraform apply
-        env: {F: "${{ matrix.cluster }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+        env: {BUCKET: "${{ vars.TF_STATE_BUCKET }}", ADMINS: "${{ vars.EKS_ADMIN_ROLE_ARNS }}", BOUNDARY: "${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}", REGION: "${{ vars.AWS_REGION }}"}
         run: |
           n="$(yq -r .name "$F")"; p="$(yq -r .platform "$F")"; tf="platforms/$p/terraform"
-          terraform -chdir="$tf" init -input=false -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform -chdir="$tf" init -input=false -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=$REGION"
           terraform -chdir="$tf" apply -input=false -auto-approve -var "cluster_file=$PWD/$F" \
-            -var 'admin_role_arns=${{ vars.EKS_ADMIN_ROLE_ARNS }}'
+            -var "admin_role_arns=$ADMINS" -var "permissions_boundary_arn=$BOUNDARY"
           aws eks update-kubeconfig --name "$n" --region "$(yq -r .aws.region "$F")"
       - name: secrets
         env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}
@@ -81,15 +83,19 @@ jobs:
         if: vars.BNK_INSTALLER == 'pipeline'
         env: {FAR_PULL_JSON: "${{ runner.temp }}/far.json", BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"}
         run: |
-          installer/install.sh --cluster "${{ matrix.cluster }}" --plan
-          installer/install.sh --cluster "${{ matrix.cluster }}"
+          installer/install.sh --cluster "$F" --plan
+          installer/install.sh --cluster "$F"
       - name: install BNK (Argo CD mode)
         if: vars.BNK_INSTALLER != 'pipeline'
-        env: {FAR_PULL_JSON: "${{ runner.temp }}/far.json", BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"}
+        env:
+          FAR_PULL_JSON: "${{ runner.temp }}/far.json"
+          BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"
+          IMAGE: "${{ needs.image.outputs.ref }}"
+          REPO: "${{ github.server_url }}/${{ github.repository }}.git"
+          REV: "${{ github.sha }}"
         run: |
-          n="$(yq -r .name "${{ matrix.cluster }}")"
-          argocd/applications.sh --cluster "${{ matrix.cluster }}" --image "${{ needs.image.outputs.ref }}" \
-            --repo "${{ github.server_url }}/${{ github.repository }}.git" --revision "${{ github.sha }}"
+          n="$(yq -r .name "$F")"
+          argocd/applications.sh --cluster "$F" --image "$IMAGE" --repo "$REPO" --revision "$REV"
           kubectl -n argocd annotate application "bnk-$n" argocd.argoproj.io/refresh=hard --overwrite >/dev/null
           for i in $(seq 1 120); do
             st="$(kubectl -n argocd get application "bnk-$n" -o jsonpath='{.status.operationState.phase}/{.status.sync.status}/{.status.health.status}')"
@@ -98,7 +104,7 @@ jobs:
           kubectl -n bnk-system logs -l job-name --tail=200 --prefix || true
           exit 1
       - name: smoke tests
-        run: tests/smoke.sh --cluster "${{ matrix.cluster }}"
+        run: tests/smoke.sh --cluster "$F"
       - name: diagnostics on failure
         if: failure()
         run: |

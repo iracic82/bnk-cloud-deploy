@@ -9,6 +9,12 @@ variable "admin_role_arns" {
   description = "IAM role ARNs that get EKS cluster-admin access (e.g. the SSO admin role, the pipeline apply role)."
 }
 
+variable "permissions_boundary_arn" {
+  type        = string
+  default     = null
+  description = "Boundary every IAM role here must carry (infra/bootstrap output). Required when the pipeline's apply role creates the stack."
+}
+
 locals {
   c   = yamldecode(file(var.cluster_file))
   aws = local.c.aws
@@ -29,4 +35,11 @@ locals {
 
 
   gpu = try(local.aws.gpu_nodes, { enabled = false })
+
+  # API endpoint: private by default. A public endpoint needs explicit CIDRs; 0.0.0.0/0 needs an
+  # explicit acknowledgement (GitHub-hosted runners have no fixed egress IP: prefer a self-hosted
+  # runner in the VPC, or a fixed-egress runner, for production).
+  api_cidrs   = try(local.aws.api_allowed_cidrs, [])
+  api_public  = length(local.api_cidrs) > 0
+  api_open_ok = !contains(local.api_cidrs, "0.0.0.0/0") || try(local.aws.api_public_open_ack, false)
 }

@@ -68,7 +68,7 @@ data "aws_iam_policy_document" "trust_plan" {
     condition {
       test     = "StringLike"
       variable = "${local.oidc}:sub"
-      values   = ["repo:${var.github_repository}:*"]
+      values   = ["repo:${var.github_repository}:pull_request", "repo:${var.github_repository}:ref:refs/heads/main"]
     }
   }
 }
@@ -95,7 +95,7 @@ data "aws_iam_policy_document" "trust_apply" {
 }
 
 resource "aws_iam_role" "plan" {
-  name                 = "${var.name_prefix}-gha-plan"
+  name                 = "bnk-cloud-deploy-gha-plan"
   assume_role_policy   = data.aws_iam_policy_document.trust_plan.json
   max_session_duration = 3600
 }
@@ -106,7 +106,7 @@ resource "aws_iam_role_policy_attachment" "plan_ro" {
 }
 
 resource "aws_iam_role" "apply" {
-  name                 = "${var.name_prefix}-gha-apply"
+  name                 = "bnk-cloud-deploy-gha-apply"
   assume_role_policy   = data.aws_iam_policy_document.trust_apply.json
   max_session_duration = 7200 # an EKS create + BNK install fits in two hours
 }
@@ -124,13 +124,34 @@ data "aws_iam_policy_document" "state" {
 }
 
 resource "aws_iam_policy" "state" {
-  name   = "${var.name_prefix}-tfstate"
+  name   = "bnk-cloud-deploy-tfstate"
   policy = data.aws_iam_policy_document.state.json
+}
+
+# plan reads state and takes the lock (terraform plan locks); it can never rewrite or delete state
+data "aws_iam_policy_document" "state_read" {
+  statement {
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.state.arn]
+  }
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.state.arn}/*"]
+  }
+  statement {
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.state.arn}/*.tflock"]
+  }
+}
+
+resource "aws_iam_policy" "state_read" {
+  name   = "bnk-cloud-deploy-tfstate-read"
+  policy = data.aws_iam_policy_document.state_read.json
 }
 
 resource "aws_iam_role_policy_attachment" "plan_state" {
   role       = aws_iam_role.plan.name
-  policy_arn = aws_iam_policy.state.arn
+  policy_arn = aws_iam_policy.state_read.arn
 }
 
 resource "aws_iam_role_policy_attachment" "apply_state" {
@@ -149,15 +170,45 @@ data "aws_iam_policy_document" "apply" {
     ]
     resources = ["*"]
   }
+  # Roles the stacks create must carry the boundary, and nobody can take it off: the apply role can
+  # create roles for EKS, nodes and IRSA, but never one with more power than the boundary.
   statement {
-    sid     = "IamUnderPrefix"
-    actions = ["iam:*"]
+    sid       = "CreateRolesOnlyWithBoundary"
+    actions   = ["iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:DeleteRolePolicy", "iam:PutRolePermissionsBoundary"]
+    resources = ["arn:${local.arn}:iam::${local.account}:role/${var.name_prefix}*"]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.boundary.arn]
+    }
+  }
+  statement {
+    sid = "ManagePrefixedRoles"
+    actions = [
+      "iam:DeleteRole", "iam:TagRole", "iam:UntagRole", "iam:UpdateRole", "iam:UpdateAssumeRolePolicy",
+      "iam:CreateInstanceProfile", "iam:DeleteInstanceProfile", "iam:AddRoleToInstanceProfile",
+      "iam:RemoveRoleFromInstanceProfile", "iam:TagInstanceProfile",
+    ]
     resources = [
       "arn:${local.arn}:iam::${local.account}:role/${var.name_prefix}*",
-      "arn:${local.arn}:iam::${local.account}:policy/${var.name_prefix}*",
       "arn:${local.arn}:iam::${local.account}:instance-profile/${var.name_prefix}*",
-      "arn:${local.arn}:iam::${local.account}:oidc-provider/oidc.eks.*",
     ]
+  }
+  statement {
+    sid       = "ManagePrefixedPolicies"
+    actions   = ["iam:CreatePolicy", "iam:DeletePolicy", "iam:CreatePolicyVersion", "iam:DeletePolicyVersion", "iam:TagPolicy", "iam:UntagPolicy"]
+    resources = ["arn:${local.arn}:iam::${local.account}:policy/${var.name_prefix}*"]
+  }
+  statement {
+    sid       = "EksOidcProviders"
+    actions   = ["iam:CreateOpenIDConnectProvider", "iam:DeleteOpenIDConnectProvider", "iam:TagOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint"]
+    resources = ["arn:${local.arn}:iam::${local.account}:oidc-provider/oidc.eks.*"]
+  }
+  statement {
+    sid       = "NeverLoosenTheGuardrails"
+    effect    = "Deny"
+    actions   = ["iam:DeleteRolePermissionsBoundary", "iam:CreatePolicyVersion", "iam:DeletePolicy", "iam:SetDefaultPolicyVersion", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:UpdateAssumeRolePolicy"]
+    resources = [aws_iam_policy.boundary.arn, "arn:${local.arn}:iam::${local.account}:role/bnk-cloud-deploy-*", "arn:${local.arn}:iam::${local.account}:policy/bnk-cloud-deploy-*"]
   }
   statement {
     sid       = "IamRead"
@@ -172,7 +223,7 @@ data "aws_iam_policy_document" "apply" {
 }
 
 resource "aws_iam_policy" "apply" {
-  name   = "${var.name_prefix}-gha-apply"
+  name   = "bnk-cloud-deploy-gha-apply"
   policy = data.aws_iam_policy_document.apply.json
 }
 
@@ -180,3 +231,25 @@ resource "aws_iam_role_policy_attachment" "apply" {
   role       = aws_iam_role.apply.name
   policy_arn = aws_iam_policy.apply.arn
 }
+
+# The ceiling for every role the EKS stack creates (cluster, nodes, IRSA, CSI). Workloads get AWS
+# service access, never IAM, Organizations or account-level changes.
+resource "aws_iam_policy" "boundary" {
+  name = "bnk-cloud-deploy-boundary"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "Workloads"
+        Effect = "Allow"
+        Action = ["ec2:*", "eks:*", "ecr:Get*", "ecr:BatchGet*", "ecr:BatchCheckLayerAvailability", "ecr:Describe*", "ecr:List*",
+          "elasticloadbalancing:*", "autoscaling:Describe*", "logs:*", "ssm:GetParameter*", "kms:Decrypt",
+        "kms:CreateGrant", "kms:GenerateDataKey*", "kms:DescribeKey", "sts:AssumeRoleWithWebIdentity", "sts:TagSession"]
+        Resource = "*"
+      },
+      { Sid = "NoIam", Effect = "Deny", Action = ["iam:*", "organizations:*", "account:*"], Resource = "*" },
+    ]
+  })
+}
+
+output "permissions_boundary_arn" { value = aws_iam_policy.boundary.arn }
