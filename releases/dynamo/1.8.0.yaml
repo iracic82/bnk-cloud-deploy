@@ -11,3 +11,13 @@ defaults:
   kv_events_ports: [20080, 20180]       # vLLM EngineCore ZMQ publishers (dynamo18 lab, 2026-12-21)
 notes:
   - "upstream lib/sidecar/vllm/deploy/agg.yaml passes --reasoning-parser none, which vLLM v0.32.0 rejects: omit it"
+# F5 EPP against this release's vLLM workers (dynamo18 lab, 2026-12-28; BNK 2.4.3, F5EPP v0.12.0-0.2.8).
+# Both defaults are wrong for Dynamo 1.8 and a block-size mismatch fails silently (no prefix hits).
+f5epp:
+  engine: vllm
+  block_size: 64            # F5EPP default 16
+  zmq_replay_port: 20180    # F5EPP default 20081
+  known_issues:
+    - "picker log 'vllm replay: unexpected frame count 4 (want 2 or 3)' on every reconnect: live KV events work, catch-up after a reconnect is lost"
+    - "picker log 'vllm:cache_config_info not found' on every scrape: harmless"
+

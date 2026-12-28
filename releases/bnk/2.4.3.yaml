@@ -113,3 +113,6 @@ prerequisites:
     cert_manager: awsbnkctl internal/intent/cluster.go:869 (EKS-proven default)
     multus: awsbnkctl manifests/multus/multus-daemonset-v4.2.4.yaml; needs --cleanup-config-on-exit=true
     gie: awsbnkctl manifests/gie/gateway-api-inference-extension-v1.5.0.yaml (ai-inference e2e)
+known_issues:
+  - "Kubernetes 1.37 rejects the 2.4.3 CRDs (f5-big-log-hslpubs: interval default must be int32): stay on 1.35 (dynamo18 lab, 2026-12-28)"
+  - "TCPRoute is refused on TCP listeners: use L4Route (gateway.k8s.f5.com/v1)"

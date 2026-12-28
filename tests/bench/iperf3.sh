@@ -3,11 +3,15 @@
 # Job. Pass --via <VIP> to go through a BNK L4 listener that forwards to the iperf3 Service, or omit
 # it for the direct baseline. JSON results land in tests/bench/results/<ts>-iperf3-<label>/.
 #   tests/bench/iperf3.sh --label direct
-#   tests/bench/iperf3.sh --label bnk --via 10.60.10.51
+#   tests/bench/iperf3.sh --label bnk --via 10.60.10.151 --gateway-class bnk-eks-lab-gatewayclass
+# With --gateway-class the script creates the L4 listener itself: a Gateway with a TCP listener and
+# F5's L4Route (gateway.k8s.f5.com/v1). BNK 2.4.3 refuses the Gateway API TCPRoute on TCP listeners
+# ("Unsupported route kinds for protocol TCP: [TCPRoute]", dynamo18 lab 2026-12-28).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$HERE/../.."
-LABEL=direct; VIA=""; NS=bnk-bench; SECS=30; STREAMS=4
-while [[ $# -gt 0 ]]; do case "$1" in --label) LABEL=$2; shift 2;; --via) VIA=$2; shift 2;;
+LABEL=direct; VIA=""; GWC=""; GWPARAMS=""; NS=bnk-bench; SECS=30; STREAMS=4
+while [[ $# -gt 0 ]]; do case "$1" in --label) LABEL=$2; shift 2;; --via) VIA=$2; shift 2;; --gateway-class) GWC=$2; shift 2;;
+  --gateway-params) GWPARAMS=$2; shift 2;;
   --seconds) SECS=$2; shift 2;; --streams) STREAMS=$2; shift 2;; *) echo "unknown $1"; exit 2;; esac; done
 IMG=$(yq -r .iperf3_image "$ROOT/releases/tools.yaml")
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -27,6 +31,31 @@ metadata: {name: iperf3-server}
 spec: {selector: {app: iperf3-server}, ports: [{port: 5201, targetPort: 5201}]}
 YAML
 kubectl -n "$NS" rollout status deploy/iperf3-server --timeout=180s >/dev/null
+if [[ -n "$VIA" && -n "$GWC" ]]; then
+  # --gateway-params "<group>/<kind>/<name>" when the class needs per-Gateway settings (EKS: GatewaySettings)
+  params=""; [[ -n "$GWPARAMS" ]] && IFS=/ read -r g k n <<<"$GWPARAMS" && params="  infrastructure: {parametersRef: {group: $g, kind: $k, name: $n}}"
+  kubectl -n "$NS" apply -f - >/dev/null <<YAML
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: iperf3-l4, namespace: $NS}
+spec:
+  gatewayClassName: $GWC
+$params
+  addresses: [{type: IPAddress, value: "$VIA"}]
+  listeners: [{name: iperf, port: 5201, protocol: TCP, allowedRoutes: {kinds: [{group: gateway.k8s.f5.com, kind: L4Route}]}}]
+---
+apiVersion: gateway.k8s.f5.com/v1
+kind: L4Route
+metadata: {name: iperf3, namespace: $NS}
+spec:
+  protocol: TCP
+  parentRefs: [{name: iperf3-l4, sectionName: iperf}]
+  rules: [{backendRefs: [{name: iperf3-server, port: 5201}]}]
+YAML
+  for _ in $(seq 30); do
+    kubectl -n "$NS" get gateway iperf3-l4 -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' | grep -qx True && break; sleep 10
+  done
+fi
 TARGET=${VIA:-iperf3-server.$NS.svc}
 JOB="iperf3-$LABEL-$(date +%s)"
 kubectl -n "$NS" create job "$JOB" --image="$IMG" -- iperf3 -c "$TARGET" -t "$SECS" -P "$STREAMS" -J >/dev/null
