@@ -71,8 +71,10 @@ jobs:
         run: |
           n="$(yq -r .name "$F")"; p="$(yq -r .platform "$F")"; tf="platforms/$p/terraform"
           terraform -chdir="$tf" init -input=false -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=$REGION"
-          terraform -chdir="$tf" apply -input=false -auto-approve -var "cluster_file=$PWD/$F" \
+          terraform -chdir="$tf" plan -input=false -out=tf.plan -var "cluster_file=$PWD/$F" \
             -var "admin_role_arns=$ADMINS" -var "permissions_boundary_arn=$BOUNDARY"
+          tests/tf-guard.sh "$tf" tf.plan        # never detach TMM's NIC by accident
+          terraform -chdir="$tf" apply -input=false tf.plan
           aws eks update-kubeconfig --name "$n" --region "$(yq -r .aws.region "$F")"
       - name: secrets
         env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}

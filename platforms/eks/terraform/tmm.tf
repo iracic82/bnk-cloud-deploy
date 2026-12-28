@@ -25,11 +25,15 @@ resource "aws_network_interface" "tmm" {
 
 # The TMM node group has exactly one instance. Read after the group exists; if AWS replaces the node,
 # the scheduled drift plan shows a missing attachment and the next apply re-attaches.
+# Guarded by tests/tf-guard.sh: a plan that would replace or destroy this attachment fails CI.
 data "aws_instances" "tmm" {
   # node group names carry a generated suffix: read the real name from the module, never rebuild it
   instance_tags        = { "eks:nodegroup-name" = split(":", module.eks.eks_managed_node_groups["tmm"].node_group_id)[1] }
   instance_state_names = ["running"]
-  depends_on           = [module.eks]
+  # No depends_on here: on a data source it defers the read to apply time whenever anything in the
+  # EKS module changes (adding the GPU node group did), the instance id turns unknown, and the
+  # attachment below is replaced: TMM's NIC is detached mid-traffic. The node group reference in
+  # instance_tags already orders this after the TMM node group, and only that group.
 }
 
 resource "aws_network_interface_attachment" "tmm" {

@@ -24,10 +24,14 @@ jobs:
             n="$(yq -r .name "$f")"; tf="platforms/$(yq -r .platform "$f")/terraform"
             terraform -chdir="$tf" init -input=false -reconfigure -backend-config="bucket=$BUCKET" \
               -backend-config="key=$(yq -r .platform "$f")/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}" >/dev/null
-            terraform -chdir="$tf" plan -input=false -lock=false -no-color -var "cluster_file=$PWD/$f" > "$RUNNER_TEMP/$n.plan" 2>&1 || true
+            terraform -chdir="$tf" plan -input=false -lock=false -no-color -out="$RUNNER_TEMP/$n.tfplan" -var "cluster_file=$PWD/$f" > "$RUNNER_TEMP/$n.plan" 2>&1 || true
+            [ -f "$RUNNER_TEMP/$n.tfplan" ] && { tests/tf-guard.sh "$tf" "$RUNNER_TEMP/$n.tfplan" >> "$RUNNER_TEMP/$n.plan" 2>&1 || echo "GUARD_FAILED" >> "$RUNNER_TEMP/guard"; }
             { echo "### $n"; grep -E '^Plan:|No changes|Error' "$RUNNER_TEMP/$n.plan" | head -5
               echo '<details><summary>full plan</summary>'; echo; echo '```'; tail -c 60000 "$RUNNER_TEMP/$n.plan"; echo '```'; echo '</details>'; } >> "$RUNNER_TEMP/comment.md"
           done
       - name: comment
         env: {GH_TOKEN: "${{ github.token }}"}
         run: gh pr comment "${{ github.event.pull_request.number }}" --edit-last --body-file "$RUNNER_TEMP/comment.md" || gh pr comment "${{ github.event.pull_request.number }}" --body-file "$RUNNER_TEMP/comment.md"
+
+      - name: fail on a guarded change
+        run: '[ ! -f "$RUNNER_TEMP/guard" ] || { echo "::error::a plan would detach the TMM NIC (see the PR comment)"; exit 1; }'

@@ -21,7 +21,7 @@ aws:
     internal_interface: false # true = second TMM leg (ens7) in its own subnet
     client_cidrs: [10.60.0.0/16] # who may reach Gateway VIPs
   gpu_nodes:
-    enabled: false # switched on only for the inference test window, then off again
+    enabled: true # switched on only for the inference test window, then off again
     instance_type: g6.xlarge
     count: 2 # 2 workers: routing and prefix-affinity are only measurable with more than one
   api_allowed_cidrs:

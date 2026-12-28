@@ -2,6 +2,7 @@
 # Preflight: tools, cluster access, Kubernetes minor, release, secrets
 for t in kubectl helm yq jq aws envsubst; do command -v "$t" >/dev/null || die "missing tool: $t"; done
 kubectl version -o json >/dev/null 2>&1 || die "cannot reach the Kubernetes API (kubeconfig/context)"
+assert_cluster "$(cl .name)" "$(cl .aws.region)"   # the context must be this cluster, not whatever was current
 minor="$(kubectl version -o json | jq -r '.serverVersion.major + "." + (.serverVersion.minor | sub("[^0-9]";""))')"
 if rel '.prerequisites.kubernetes_minors[]' | grep -qx "$minor"; then ok "Kubernetes $minor is qualified for BNK $BNK_VERSION"
 else info "Kubernetes $minor is not in BNK $BNK_VERSION's qualified list ($(rel '.prerequisites.kubernetes_minors | join(",")'))"; fi

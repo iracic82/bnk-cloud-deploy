@@ -10,6 +10,7 @@ trap 'printf "  ✗ failed: %s:%s: %s\n" "${BASH_SOURCE[0]#"$ROOT"/}" "$LINENO" 
 DRY_RUN=0; UNINSTALL=0; export DRY_RUN   # read by plan() in common.sh
 while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --plan) DRY_RUN=1; shift;;
   --uninstall) UNINSTALL=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
+[[ "$DRY_RUN$UNINSTALL" == 11 ]] && { echo "--plan and --uninstall together: a plan never deletes"; exit 2; }
 # shellcheck source=../../installer/lib/common.sh
 source "$ROOT/installer/lib/common.sh"
 REL="$ROOT/releases/dynamo/$(cl .dynamo).yaml"; [[ -f "$REL" ]] || die "no release file $REL"
@@ -19,6 +20,7 @@ CLUSTER="$(cl .name)"; DYNAMO_VERSION="$(dy .version)"; MODEL="$(cl .inference.m
 BLOCK_SIZE="$(dy .f5epp.block_size)"; REPLAY_PORT="$(dy .f5epp.zmq_replay_port)"; WORKERS="$(cl '.aws.gpu_nodes.count')"
 IMG_FRONTEND="$(dy .images.frontend)"; IMG_SIDECAR="$(dy .images.sidecar)"; IMG_VLLM="$(dy .images.vllm)"
 REGION="$(cl .aws.region)"
+assert_cluster "$CLUSTER" "$REGION"
 FACTS="$(aws ssm get-parameter --region "$REGION" --name "/bnk-cloud-deploy/$CLUSTER/facts" --query Parameter.Value --output text)"
 EXT="$(jq -r .subnets.ext.cidr <<<"$FACTS")"; P="${EXT%.*/*}"
 VIP_EPP="$P.$(cl .inference.vips.epp)"; VIP_FRONTEND="$P.$(cl .inference.vips.frontend)"

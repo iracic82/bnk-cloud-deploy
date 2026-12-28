@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; source "$ROOT/installer/lib/common.sh"
 while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --repo) REPO=$2; shift 2;;
   --revision) REV=$2; shift 2;; --image) IMAGE=$2; shift 2;; *) echo "unknown $1"; exit 2;; esac; done
 CLUSTER="$(yq -r .name "$CLUSTER_FILE")"; REGION="$(yq -r .aws.region "$CLUSTER_FILE")"
+assert_cluster "$CLUSTER" "$REGION"
 FACTS="$(aws ssm get-parameter --region "$REGION" --name "/bnk-cloud-deploy/$CLUSTER/facts" --query Parameter.Value --output text)"
 helm repo add argo https://argoproj.github.io/argo-helm >/dev/null 2>&1 || true
 helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace --version "$(yq -r .argocd_chart "$ROOT/releases/tools.yaml")" \

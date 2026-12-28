@@ -64,3 +64,13 @@ far_secret() {
   kubectl -n "$1" create secret generic far-secret --type=kubernetes.io/dockerconfigjson \
     --from-literal=.dockerconfigjson="$(printf '{"auths":{"repo.f5.com":{"auth":"%s"}}}' "$auth")" --dry-run=client -o yaml | kapply
 }
+
+# assert_cluster <name> <region>: the kubeconfig context must point at that EKS cluster, so a stale
+# context can never install into (or delete from) some other cluster.
+assert_cluster() {
+  local want have
+  want="$(aws eks describe-cluster --name "$1" --region "$2" --query cluster.endpoint --output text)" || die "EKS cluster $1 not found in $2"
+  have="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+  [[ "${want%/}" == "${have%/}" ]] || die "kubeconfig points at $have, not $1 ($want): run aws eks update-kubeconfig --name $1 --region $2"
+}
+
