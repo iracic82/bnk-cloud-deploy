@@ -75,9 +75,10 @@ ok "$r worker(s) ready"
 for g in inference-epp inference-frontend; do wait_cond Programmed 300 -n "$NS" gateway "$g" || die "Gateway $g not programmed"; done
 for v in "$VIP_EPP" "$VIP_FRONTEND"; do
   out="$(kubectl -n "$NS" run "probe-$RANDOM" --rm -i --restart=Never --image=curlimages/curl:8.11.1 --command -- \
-    curl -s -m 60 "http://$v/v1/chat/completions" -H 'content-type: application/json' \
+    curl -s -m 60 -w '\n' "http://$v/v1/chat/completions" -H 'content-type: application/json' \
     -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":8}" 2>/dev/null || true)"
-  jq -e '.choices[0].message' >/dev/null 2>&1 <<<"$out" || die "no completion through $v: ${out:0:200}"
+  # kubectl run --rm appends 'pod "..." deleted': curl ends its JSON with a newline (-w) and only that line is parsed
+  grep '^{' <<<"$out" | jq -e '.choices[0].message' >/dev/null 2>&1 || die "no completion through $v: ${out:0:200}"
   ok "completion through $v"
 done
 echo "done"
