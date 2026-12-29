@@ -115,7 +115,9 @@ redact() {
 }
 
 diagnose() {
-  local k="kubectl --request-timeout=15s"
+  # timeout(1), not --request-timeout: any such override flag stops kubectl from falling back to its
+  # in-cluster config, and in the install pod it then dials localhost:8080 (e2e run 12, tested in a pod).
+  local k="timeout 20 kubectl"
   trap - ERR; set +e   # best effort: a failed read here is reported, not a second failure
   local err
   err="$($k get ns -o name 2>&1 >/dev/null)" || { echo "── no diagnostics: the Kubernetes API refused a read: $(head -c 300 <<<"$err" | redact)" >&2; return 0; }
