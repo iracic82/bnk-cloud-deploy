@@ -23,6 +23,9 @@ while [[ $# -gt 0 ]]; do case "$1" in
 export DRY_RUN CLUSTER_FILE ROOT
 # shellcheck source=lib/common.sh
 source "$ROOT/installer/lib/common.sh"
+# A failed install leaves its evidence in the log: in CI the cluster (and its control-plane logs) is
+# destroyed minutes later, so this is the only record of why (e2e run 10: GatewayClass not Accepted).
+trap 'rc=$?; if (( rc != 0 )) && ! plan && [[ "$LIST" != 1 ]]; then diagnose || true; fi' EXIT
 
 PLATFORM="$(cl .platform)"; CLUSTER="$(cl .name)"; BNK_VERSION="$(cl .bnk)"
 RELEASE_FILE="$ROOT/releases/bnk/$BNK_VERSION.yaml"

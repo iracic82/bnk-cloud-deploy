@@ -82,3 +82,27 @@ assert_cluster() {
   [[ "${want%/}" == "${have%/}" ]] || die "kubeconfig points at $have, not $1 ($want): run aws eks update-kubeconfig --name $1 --region $2"
 }
 
+
+# diagnose: what BNK's controllers report, after a failed install. Status only, never spec (the
+# License spec holds the JWT); controller logs are filtered to warnings and errors.
+diagnose() {
+  local k="kubectl --request-timeout=15s"
+  trap - ERR; set +e   # best effort: a failed read here is reported, not a second failure
+  $k get ns >/dev/null 2>&1 || { echo "── no diagnostics: the Kubernetes API is not reachable" >&2; return 0; }
+  echo "── diagnostics ──" >&2
+  {
+    echo "# GatewayClass / Infra / CNEInstance / License status"
+    $k get gatewayclass -o json 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, controller: .spec.controllerName, conditions: .status.conditions}' 2>&1
+    $k get infra,cneinstance -A -o json 2>/dev/null | jq -c '.items[]? | {kind, name: .metadata.name, conditions: .status.conditions, status: (.status | del(.conditions)?)}' 2>&1
+    $k get licenses.k8s.f5net.com -A -o json 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, status}' 2>&1
+    echo "# f5-cne-system pods"
+    $k -n f5-cne-system get pods -o wide 2>&1
+    echo "# warning events (f5-cne-system, last 30)"
+    $k -n f5-cne-system get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -30
+    local d
+    for d in $($k -n f5-cne-system get deploy -o name 2>/dev/null); do
+      echo "# $d: warnings/errors in the last 300 log lines"
+      $k -n f5-cne-system logs "$d" --all-containers --tail=300 2>&1 | grep -iE 'error|fail|warn|denied|licen|gatewayclass' | tail -25
+    done
+  } >&2
+}
