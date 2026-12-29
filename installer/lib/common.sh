@@ -87,13 +87,30 @@ assert_cluster() {
 # names (assert_cluster, re-run here so a --phase run is covered too). Status fields only, never spec
 # (the License spec holds the JWT), and everything passes through redact on its way to the log.
 redact() {
-  local lic="${BNK_LICENSE_JWT:-}"
-  [[ -z "$lic" && -n "${BNK_LICENSE_FILE:-}" && -r "$BNK_LICENSE_FILE" ]] && lic="$(tr -d ' \r\n' <"$BNK_LICENSE_FILE")"
-  sed -E -e 's/eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)*/[REDACTED-JWT]/g' \
-         -e 's/([Bb]earer)[[:space:]]+[^[:space:]"]+/\1 [REDACTED]/g' \
-         -e 's/("?(password|passwd|token|secret|jwt|apikey|api_key|authorization)"?[[:space:]]*[:=][[:space:]]*)"?[^",[:space:]}]+"?/\1[REDACTED]/Ig' |
-    if [[ -n "$lic" ]]; then awk -v s="$lic" '{ while ((i = index($0, s)) > 0) $0 = substr($0, 1, i-1) "[REDACTED-LICENSE]" substr($0, i+length(s)); print }'; else cat; fi
+  # Literal secrets first: the licence, and every string in the registry pull secret (its auth,
+  # username, password and the base64 forms), so they go even where no pattern would catch them.
+  local lits=() v
+  [[ -n "${BNK_LICENSE_JWT:-}" ]] && lits+=("$BNK_LICENSE_JWT")
+  [[ -n "${BNK_LICENSE_FILE:-}" && -r "$BNK_LICENSE_FILE" ]] && lits+=("$(tr -d ' \r\n' <"$BNK_LICENSE_FILE")")
+  if [[ -n "${FAR_PULL_JSON:-}" && -r "$FAR_PULL_JSON" ]]; then
+    lits+=("$(tr -d '\r\n' <"$FAR_PULL_JSON")" "$(base64 -w0 <"$FAR_PULL_JSON")")
+    while IFS= read -r v; do [[ ${#v} -ge 8 ]] && lits+=("$v" "$(printf %s "$v" | base64 -w0)"); done \
+      < <(jq -r '.. | strings' "$FAR_PULL_JSON" 2>/dev/null)
+  fi
+  local keys='(proxy-)?authorization|auth|password|passwd|token|access_?token|refresh_?token|id_?token|secret|client_?secret|jwt|api_?key|access_?key|secret_?access_?key|private_?key|_json_key(_base64)?|credentials?'
+  local q='\\*"?'   # an optional quote, possibly escaped once or more (JSON inside JSON)
+  { if ((${#lits[@]})); then printf '%s\0' "${lits[@]}"; fi; printf '\1'; cat; } |
+  awk 'BEGIN { RS = "\1"; getline blob; n = split(blob, L, "\0"); RS = "\n" }
+       { for (k = 1; k <= n; k++) if (length(L[k]) >= 8) while ((i = index($0, L[k])) > 0) $0 = substr($0, 1, i-1) "[REDACTED]" substr($0, i + length(L[k])); print }' |
+  # Groups: \1 key and separator (\2-\4 are inside $keys), then the value. Order matters: the scheme
+  # rule leaves "Bearer [REDACTED]", which the bare-value rule then skips (its value starts with "[").
+  sed -E \
+    -e 's/\b(basic|bearer|digest|negotiate)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}/\1 [REDACTED]/Ig' \
+    -e 's/(('"$keys"')'"$q"'[[:space:]]*[:=][[:space:]]*)(\\*")[^"\\]*\\*"/\1\5[REDACTED]\5/Ig' \
+    -e 's/(('"$keys"')'"$q"'[[:space:]]*[:=][[:space:]]*)((basic|bearer|digest|negotiate) +)?([^"[:space:],}\\[][^[:space:],}\\]*)/\1\5[REDACTED]/Ig' \
+    -e 's/eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)*/[REDACTED-JWT]/g'
 }
+
 diagnose() {
   local k="kubectl --request-timeout=15s"
   trap - ERR; set +e   # best effort: a failed read here is reported, not a second failure

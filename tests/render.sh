@@ -49,9 +49,29 @@ for c in "2 0" "9 1"; do
 done
 rm -rf "$t"
 echo "ok  argocd wait loop survives 2 failed API reads and gives up after 5"
-# Installer diagnostics go to CI logs: JWTs, bearer tokens, secret-ish key/values and the licence
-# itself must come out redacted.
-got="$(printf '%s\n' 'a eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig' 'Bearer abc.def' '{"token":"t0k"}' 'x LICVALUE123 y' |
-  BNK_LICENSE_JWT=LICVALUE123 bash -c 'source "$1/installer/lib/common.sh" 2>/dev/null; redact' _ "$ROOT")"
-if grep -qE 'eyJhbGci|abc\.def|t0k|LICVALUE123' <<<"$got"; then echo "FAIL installer redact leaks: $got"; fail=1; else echo "ok  installer diagnostics redact JWTs, bearer tokens, secrets and the licence"; fi
+# Installer diagnostics go to CI logs. Every secret below (fake) must come out redacted, in plain,
+# quoted, escaped and double-escaped JSON, auth headers, a dockerconfig, and the literal values of
+# the licence and the registry pull secret; the ordinary error line must survive.
+t="$(mktemp -d)"
+printf '{"auths":{"repo.f5.com":{"auth":"dXNlcjpGQVJTRUNSRVQxMjM=","username":"faruser1","password":"FARSECRET123"}}}' > "$t/far.json"
+got="$(FAR_PULL_JSON="$t/far.json" BNK_LICENSE_JWT=LICVALUE123456 bash -c 'source "$1/installer/lib/common.sh" 2>/dev/null; redact' _ "$ROOT" <<'IN'
+Authorization: Bearer abcdefghijk.lmn
+authorization: Basic dXNlcjpwYXNzd29yZDE=
+header Proxy-Authorization=Digest username123xyz
+{"password":"hunter2 with spaces","x":1}
+{\"token\":\"esc-tok-value\",\"y\":2}
+{\\\"client_secret\\\":\\\"dbl-esc-secret\\\"}
+dockerconfig {"auths":{"r":{"auth":"QUJDREVGR0hJSktM"}}}
+pull dXNlcjpGQVJTRUNSRVQxMjM= and FARSECRET123
+aws_secret_access_key=AKIAxxSECRETxx private_key: "-----BEGIN KEY-----"
+tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig
+lic LICVALUE123456 end
+level=error msg="GatewayClass not accepted"
+IN
+)"
+rm -rf "$t"
+leak='abcdefghijk|dXNlcjpwYXNzd29yZDE|username123xyz|hunter2|esc-tok-value|dbl-esc-secret|QUJDREVGR0hJSktM|dXNlcjpGQVJTRUNSRVQxMjM|FARSECRET123|AKIAxxSECRETxx|BEGIN KEY|eyJhbGci|LICVALUE123456'
+if grep -qE "$leak" <<<"$got" || ! grep -q 'msg="GatewayClass not accepted"' <<<"$got"; then
+  echo "FAIL installer redact:"; grep -nE "$leak" <<<"$got"; fail=1
+else echo "ok  installer diagnostics redact secrets (headers, JSON at three escape levels, dockerconfig, literals)"; fi
 exit $fail
