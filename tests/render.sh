@@ -49,29 +49,38 @@ for c in "2 0" "9 1"; do
 done
 rm -rf "$t"
 echo "ok  argocd wait loop survives 2 failed API reads and gives up after 5"
-# Installer diagnostics go to CI logs. Every secret below (fake) must come out redacted, in plain,
-# quoted, escaped and double-escaped JSON, auth headers, a dockerconfig, and the literal values of
-# the licence and the registry pull secret; the ordinary error line must survive.
+# Installer diagnostics go to CI logs. The fixture is shaped like the real FAR file (a base64
+# service-account key); far_secret derives the registry auth from it, so that derived value must go
+# too. Every fake secret below must come out redacted; the three ordinary lines must survive.
 t="$(mktemp -d)"
-printf '{"auths":{"repo.f5.com":{"auth":"dXNlcjpGQVJTRUNSRVQxMjM=","username":"faruser1","password":"FARSECRET123"}}}' > "$t/far.json"
-got="$(FAR_PULL_JSON="$t/far.json" BNK_LICENSE_JWT=LICVALUE123456 bash -c 'source "$1/installer/lib/common.sh" 2>/dev/null; redact' _ "$ROOT" <<'IN'
+jq -cn '{type: "service_account", private_key_id: "fakekeyid1234567", client_email: "far@fake.iam",
+         private_key: "-----BEGIN PRIVATE KEY-----\nMIIEfakeLINEoneABCDEFGHIJ\nMIIEfakeLINEtwoKLMNOPQRST\n-----END PRIVATE KEY-----\n"}' | base64 -w0 > "$t/far.b64"
+derived="$(printf '_json_key_base64:%s' "$(tr -d '[:space:]' <"$t/far.b64")" | base64 -w0)"
+got="$( { cat <<'IN'
 Authorization: Bearer abcdefghijk.lmn
 authorization: Basic dXNlcjpwYXNzd29yZDE=
 header Proxy-Authorization=Digest username123xyz
 {"password":"hunter2 with spaces","x":1}
+{"password":"a\\b\"c hunter3"}
 {\"token\":\"esc-tok-value\",\"y\":2}
 {\\\"client_secret\\\":\\\"dbl-esc-secret\\\"}
+unterminated {"token":"unterm secret value
 dockerconfig {"auths":{"r":{"auth":"QUJDREVGR0hJSktM"}}}
-pull dXNlcjpGQVJTRUNSRVQxMjM= and FARSECRET123
-aws_secret_access_key=AKIAxxSECRETxx private_key: "-----BEGIN KEY-----"
+svc {"private_key": "-----BEGIN PRIVATE KEY-----\nMIIEfakeLINEoneABCDEFGHIJ\n
+a lone key line MIIEfakeLINEtwoKLMNOPQRST
+aws_secret_access_key=AKIAxxSECRETxx
 tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig
 lic LICVALUE123456 end
 level=error msg="GatewayClass not accepted"
+image repo.f5.com/x@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+msg="oauth: author=bob tokens refreshed"
 IN
-)"
+echo "bare auth $derived"; } | FAR_PULL_JSON="$t/far.b64" BNK_LICENSE_JWT=LICVALUE123456 bash -c 'source "$1/installer/lib/common.sh" 2>/dev/null; redact' _ "$ROOT")"
 rm -rf "$t"
-leak='abcdefghijk|dXNlcjpwYXNzd29yZDE|username123xyz|hunter2|esc-tok-value|dbl-esc-secret|QUJDREVGR0hJSktM|dXNlcjpGQVJTRUNSRVQxMjM|FARSECRET123|AKIAxxSECRETxx|BEGIN KEY|eyJhbGci|LICVALUE123456'
-if grep -qE "$leak" <<<"$got" || ! grep -q 'msg="GatewayClass not accepted"' <<<"$got"; then
-  echo "FAIL installer redact:"; grep -nE "$leak" <<<"$got"; fail=1
-else echo "ok  installer diagnostics redact secrets (headers, JSON at three escape levels, dockerconfig, literals)"; fi
+leak="abcdefghijk|dXNlcjpwYXNzd29yZDE|username123xyz|hunter2|hunter3|esc-tok-value|dbl-esc-secret|unterm secret|QUJDREVGR0hJSktM|MIIEfake|AKIAxxSECRETxx|eyJhbGci|LICVALUE123456|${derived:0:24}"
+keep=('msg="GatewayClass not accepted"' 'sha256:0123456789abcdef' 'oauth: author=bob')
+bad=0; grep -qE "$leak" <<<"$got" && bad=1
+for k in "${keep[@]}"; do grep -qF "$k" <<<"$got" || bad=1; done
+if (( bad )); then echo "FAIL installer redact:"; echo "$got"; fail=1
+else echo "ok  installer diagnostics redact secrets (auth schemes, JSON at 3 escape levels, unterminated, PEM, FAR-derived auth, literals)"; fi
 exit $fail
