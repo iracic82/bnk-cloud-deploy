@@ -7,6 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0} # tests/render.sh replays a known commit range through ci/affected.sh
       - uses: hashicorp/setup-terraform@v3
         with: {terraform_version: "1.16.1"}
       - name: tools

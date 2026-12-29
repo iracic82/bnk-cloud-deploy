@@ -28,4 +28,12 @@ for k in "$ROOT"/argocd/*/kustomization.yaml; do
   if yq -e 'select(.metadata.name == null)' >/dev/null 2>&1 <<<"$out"; then echo "FAIL ${d#"$ROOT"/}: object without metadata.name"; fail=1; fi
   echo "ok  kustomize ${d#"$ROOT"/} ($(yq -N '.kind' <<<"$out" | sort | uniq -c | awk '{print $2"x"$1}' | tr '\n' ' '))"
 done
+# Deploy targets: the script must exit 0 when nothing is affected (it once exited 1 silently, so every
+# push-triggered deploy failed in "targets").
+# b06a9b4 changed a disabled cluster file only: the case that broke (needs history: fetch-depth 0).
+for a in "--all" "HEAD HEAD" "b06a9b4~1 b06a9b4"; do
+  # shellcheck disable=SC2086
+  "$ROOT/ci/affected.sh" $a >/dev/null || { echo "FAIL ci/affected.sh $a exited non-zero"; fail=1; }
+done
+echo "ok  ci/affected.sh exits 0 (--all, empty change, disabled cluster file changed)"
 exit $fail
