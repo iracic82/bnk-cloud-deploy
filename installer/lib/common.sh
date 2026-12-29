@@ -117,7 +117,8 @@ redact() {
 diagnose() {
   local k="kubectl --request-timeout=15s"
   trap - ERR; set +e   # best effort: a failed read here is reported, not a second failure
-  $k get ns >/dev/null 2>&1 || { echo "── no diagnostics: the Kubernetes API is not reachable" >&2; return 0; }
+  local err
+  err="$($k get ns -o name 2>&1 >/dev/null)" || { echo "── no diagnostics: the Kubernetes API refused a read: $(head -c 300 <<<"$err" | redact)" >&2; return 0; }
   ( assert_cluster "$(cl .name)" "$(cl .aws.region)" ) >/dev/null 2>&1 || { echo "── no diagnostics: kubectl does not point at $(cl .name)" >&2; return 0; }
   echo "── diagnostics ──" >&2
   {
