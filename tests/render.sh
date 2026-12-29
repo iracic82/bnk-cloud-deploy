@@ -49,4 +49,9 @@ for c in "2 0" "9 1"; do
 done
 rm -rf "$t"
 echo "ok  argocd wait loop survives 2 failed API reads and gives up after 5"
+# Installer diagnostics go to CI logs: JWTs, bearer tokens, secret-ish key/values and the licence
+# itself must come out redacted.
+got="$(printf '%s\n' 'a eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig' 'Bearer abc.def' '{"token":"t0k"}' 'x LICVALUE123 y' |
+  BNK_LICENSE_JWT=LICVALUE123 bash -c 'source "$1/installer/lib/common.sh" 2>/dev/null; redact' _ "$ROOT")"
+if grep -qE 'eyJhbGci|abc\.def|t0k|LICVALUE123' <<<"$got"; then echo "FAIL installer redact leaks: $got"; fail=1; else echo "ok  installer diagnostics redact JWTs, bearer tokens, secrets and the licence"; fi
 exit $fail

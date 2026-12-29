@@ -83,18 +83,28 @@ assert_cluster() {
 }
 
 
-# diagnose: what BNK's controllers report, after a failed install. Status only, never spec (the
-# License spec holds the JWT); controller logs are filtered to warnings and errors.
+# diagnose: what BNK's controllers report, after a failed install. Only on the cluster the cluster file
+# names (assert_cluster, re-run here so a --phase run is covered too). Status fields only, never spec
+# (the License spec holds the JWT), and everything passes through redact on its way to the log.
+redact() {
+  local lic="${BNK_LICENSE_JWT:-}"
+  [[ -z "$lic" && -n "${BNK_LICENSE_FILE:-}" && -r "$BNK_LICENSE_FILE" ]] && lic="$(tr -d ' \r\n' <"$BNK_LICENSE_FILE")"
+  sed -E -e 's/eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]+)*/[REDACTED-JWT]/g' \
+         -e 's/([Bb]earer)[[:space:]]+[^[:space:]"]+/\1 [REDACTED]/g' \
+         -e 's/("?(password|passwd|token|secret|jwt|apikey|api_key|authorization)"?[[:space:]]*[:=][[:space:]]*)"?[^",[:space:]}]+"?/\1[REDACTED]/Ig' |
+    if [[ -n "$lic" ]]; then awk -v s="$lic" '{ while ((i = index($0, s)) > 0) $0 = substr($0, 1, i-1) "[REDACTED-LICENSE]" substr($0, i+length(s)); print }'; else cat; fi
+}
 diagnose() {
   local k="kubectl --request-timeout=15s"
   trap - ERR; set +e   # best effort: a failed read here is reported, not a second failure
   $k get ns >/dev/null 2>&1 || { echo "── no diagnostics: the Kubernetes API is not reachable" >&2; return 0; }
+  ( assert_cluster "$(cl .name)" "$(cl .aws.region)" ) >/dev/null 2>&1 || { echo "── no diagnostics: kubectl does not point at $(cl .name)" >&2; return 0; }
   echo "── diagnostics ──" >&2
   {
-    echo "# GatewayClass / Infra / CNEInstance / License status"
-    $k get gatewayclass -o json 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, controller: .spec.controllerName, conditions: .status.conditions}' 2>&1
-    $k get infra,cneinstance -A -o json 2>/dev/null | jq -c '.items[]? | {kind, name: .metadata.name, conditions: .status.conditions, status: (.status | del(.conditions)?)}' 2>&1
-    $k get licenses.k8s.f5net.com -A -o json 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, status}' 2>&1
+    echo "# GatewayClass / Infra / CNEInstance conditions, License state"
+    $k get gatewayclass -o json 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, controller: .spec.controllerName, conditions: [.status.conditions[]? | {type, status, reason, message}]}'
+    $k get infra,cneinstance -A -o json 2>/dev/null | jq -c '.items[]? | {kind, name: .metadata.name, conditions: [.status.conditions[]? | {type, status, reason, message}]}'
+    $k get licenses.k8s.f5net.com -A -o json 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, state: .status.state, expiry: .status.licenseExpiryDate, conditions: [.status.conditions[]? | {type, status, reason}]}'
     echo "# f5-cne-system pods"
     $k -n f5-cne-system get pods -o wide 2>&1
     echo "# warning events (f5-cne-system, last 30)"
@@ -102,7 +112,7 @@ diagnose() {
     local d
     for d in $($k -n f5-cne-system get deploy -o name 2>/dev/null); do
       echo "# $d: warnings/errors in the last 300 log lines"
-      $k -n f5-cne-system logs "$d" --all-containers --tail=300 2>&1 | grep -iE 'error|fail|warn|denied|licen|gatewayclass' | tail -25
+      $k -n f5-cne-system logs "$d" --all-containers --tail=300 2>&1 | grep -iE 'error|fail|warn|denied|gatewayclass' | tail -25
     done
-  } >&2
+  } 2>&1 | redact >&2
 }
