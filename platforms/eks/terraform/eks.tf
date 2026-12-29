@@ -65,8 +65,10 @@ locals {
       min_size       = local.aws.system_nodes.count
       max_size       = local.aws.system_nodes.count + 1
       desired_size   = local.aws.system_nodes.count
-      # root volume: AMI default (20 GiB). disk_size would be ignored (see the gpu group); resizing
-      # rolls these nodes, and for the TMM node that means a new ENI attachment (tests/tf-guard.sh).
+      # Root volume through the launch template (disk_size would be ignored, see the gpu group). The AMI
+      # default of 20 GiB filled with BNK's and Dynamo's images: DiskPressure and an evicted Dynamo
+      # frontend on both system nodes (e2e run 8). Changing it rolls these nodes.
+      block_device_mappings         = { xvda = { device_name = "/dev/xvda", ebs = { volume_size = try(local.aws.system_nodes.root_volume_gib, 80), volume_type = "gp3", encrypted = true, delete_on_termination = true } } }
       iam_role_name                 = "${local.name}-system-node"
       iam_role_use_name_prefix      = false
       iam_role_permissions_boundary = var.permissions_boundary_arn
