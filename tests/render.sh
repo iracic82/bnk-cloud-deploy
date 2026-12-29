@@ -36,4 +36,17 @@ for a in "--all" "HEAD HEAD" "b06a9b4~1 b06a9b4"; do
   "$ROOT/ci/affected.sh" $a >/dev/null || { echo "FAIL ci/affected.sh $a exited non-zero"; fail=1; }
 done
 echo "ok  ci/affected.sh exits 0 (--all, empty change, disabled cluster file changed)"
+
+# The Argo CD wait loop must ride out a transient API error (run 9: EKS's authenticator timed out on
+# STS and answered one 401) and must still give up when the API stays down. Stub kubectl, no sleep.
+t="$(mktemp -d)"; awk '/^miss=0$/,/^done$/' "$ROOT/argocd/applications.sh" > "$t/loop"
+for c in "2 0" "9 1"; do
+  read -r fails want <<<"$c"; echo 0 > "$t/n"
+  rc=0; FAILS=$fails T=$t bash -c 'set -euo pipefail; CLUSTER=x; ok(){ :; }; sleep(){ :; }
+    kubectl(){ local n; n=$(( $(cat "$T/n") + 1 )); echo "$n" > "$T/n"; if (( n <= FAILS )); then return 1; fi; echo Succeeded/Synced/Healthy; }
+    . "$T/loop"; exit 1' >/dev/null 2>&1 || rc=$?
+  [[ "$rc" == "$want" ]] || { echo "FAIL argocd wait loop: $fails failed reads gave rc=$rc, want $want"; fail=1; }
+done
+rm -rf "$t"
+echo "ok  argocd wait loop survives 2 failed API reads and gives up after 5"
 exit $fail

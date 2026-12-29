@@ -49,8 +49,14 @@ YAML
 ok "Application bnk-$CLUSTER -> $REPO@$REV (installer $IMAGE)"
 [[ "$WAIT" == 1 ]] || exit 0
 kubectl -n argocd annotate application "bnk-$CLUSTER" argocd.argoproj.io/refresh=hard --overwrite >/dev/null
+# One failed read is not a verdict: EKS's authenticator can time out on STS and answer 401 for a
+# single call. Five failed reads in a row (2.5 min) are.
+miss=0
 for _ in $(seq 1 120); do
-  st="$(kubectl -n argocd get application "bnk-$CLUSTER" -o jsonpath='{.status.operationState.phase}/{.status.sync.status}/{.status.health.status}')"
+  if ! st="$(kubectl -n argocd get application "bnk-$CLUSTER" -o jsonpath='{.status.operationState.phase}/{.status.sync.status}/{.status.health.status}')"; then
+    miss=$((miss + 1)); echo "API read failed ($miss/5)"; if (( miss >= 5 )); then break; fi; sleep 30; continue
+  fi
+  miss=0
   echo "$st"; case "$st" in Succeeded/Synced/Healthy) ok "bnk-$CLUSTER synced and healthy"; exit 0;; Failed/*|Error/*) break;; esac; sleep 30
 done
 kubectl -n bnk-system logs -l job-name --tail=200 --prefix || true
