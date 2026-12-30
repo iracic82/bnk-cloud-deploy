@@ -1,0 +1,51 @@
+# Ingress allowlists for the backends in ${NS}. Only these pods are fenced, so the kps operator webhook,
+# kube-state-metrics and the scraper keep working. Needs a CNI that enforces NetworkPolicy (EKS: VPC CNI
+# enableNetworkPolicy, set by Terraform). kubelet probes and kubectl port-forward are not pod-to-pod
+# traffic, so they still pass. install.sh proves the fence: an unlabelled pod is dropped on every port
+# below, while the scrape -> gateway -> Prometheus chain and Grafana's datasources stay healthy.
+# Pod labels come from the pinned charts (helm template) and, for Prometheus, prometheus-operator
+# v0.96.0 makeSelectorLabels (label "prometheus: <name>").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: otlp-gateway-ingress, namespace: ${NS}}
+spec:   # OTLP in: Dynamo's traces, AIPerf's client metrics, the scraper's forwarded metrics
+  podSelector: {matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: otel-collector}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: dynamo}}
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: bnk-bench}}
+    - podSelector: {matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: otel-scraper}}
+    ports: [{port: 4317}, {port: 4318}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-ingress, namespace: ${NS}}
+spec:   # writes only from the gateway (OTLP); queries from Grafana and Dynamo's operator and planner
+  podSelector: {matchLabels: {prometheus: kps-prometheus}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: {matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: otel-collector}}
+    - podSelector: {matchLabels: {app.kubernetes.io/name: grafana, app.kubernetes.io/instance: kps}}
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: dynamo}}
+    ports: [{port: 9090}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: tempo-ingress, namespace: ${NS}}
+spec:   # traces in from the gateway only; queries from Grafana only
+  podSelector: {matchLabels: {app.kubernetes.io/name: tempo, app.kubernetes.io/instance: tempo}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{podSelector: {matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: otel-collector}}}]
+    ports: [{port: 4317}]
+  - from: [{podSelector: {matchLabels: {app.kubernetes.io/name: grafana, app.kubernetes.io/instance: kps}}}]
+    ports: [{port: 3200}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: grafana-ingress, namespace: ${NS}}
+spec:   # nothing reaches Grafana pod-to-pod; operators use kubectl port-forward (or add your own ingress)
+  podSelector: {matchLabels: {app.kubernetes.io/name: grafana, app.kubernetes.io/instance: kps}}
+  policyTypes: [Ingress]

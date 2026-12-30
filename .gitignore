@@ -4,3 +4,4 @@ backend_override.tf
 *.tfstate*
 tests/bench/results/
 __pycache__/
+.obs-test.*/

@@ -174,13 +174,21 @@ fi
 
 KPS="$(tool kube_prometheus_stack)"; OTC="$(tool otel_collector_chart)"; TEMPO="$(tool tempo_chart)"; DCGM="$(tool dcgm_exporter_chart)"
 echo "Observability on $CLUSTER: mode $MODE${EXT:+, forwarding to $EXT}$(plan && echo '  (plan)')"
+PF_PIDS=()
+pf() {   # svc local-port remote-port: kubectl port-forward in the background until this script exits
+  kubectl -n "$NS" port-forward "svc/$1" "$2:$3" >/dev/null 2>&1 & PF_PIDS+=("$!")
+  for _ in $(seq 1 20); do if curl -s -o /dev/null -m 2 "http://127.0.0.1:$2/"; then return 0; fi; sleep 1; done
+  die "port-forward to svc/$1:$3 did not come up"
+}
 hup() {   # release chart version repo values-file override-key: the cluster file's overrides go last, so they win
   overrides "$6" > "$V/$1-overrides.yaml"
   if plan; then ok "plan: would install $2 $3 as $1"; return 0; fi
   helm upgrade --install "$1" "$2" --repo "$4" --version "$3" -n "$NS" --create-namespace -f "$5" -f "$V/$1-overrides.yaml" --wait --timeout 10m >/dev/null
   ok "$1 ($2 $3)"
 }
-V="$(mktemp -d)"; trap 'rm -rf "$V"' EXIT
+V="$(mktemp -d)"
+cleanup() { local pid; rm -rf "$V"; for pid in "${PF_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done; }
+trap cleanup EXIT
 kubectl create namespace "$NS" --dry-run=client -o yaml | kapply
 
 # 1. a client certificate for scraping BNK, from the same cluster CA that signs BNK's OTEL certs
@@ -221,9 +229,16 @@ if [[ "$MODE" == bundled ]]; then
     DV="$(yq -r .version "$ROOT/releases/dynamo/$DYN.yaml")"
     if plan; then ok "plan: would load the Dynamo $DV Grafana dashboard"
     else
-      curl -fsSL "https://raw.githubusercontent.com/ai-dynamo/dynamo/v$DV/deploy/observability/grafana-dynamo-dashboard-configmap.yaml" \
-        | yq '.metadata.namespace = "'"$NS"'" | .metadata.labels.grafana_dashboard = "1"' | kapply
-      ok "Grafana dashboard: Dynamo $DV"
+      # vendored (ai-dynamo/dynamo v$DV deploy/observability/grafana-dynamo-dashboard-configmap.yaml,
+      # its .data only): nothing fetched at install time reaches the API server
+      DASH="$ROOT/apps/observability/dashboards/dynamo-$DV.json"
+      if [[ -f "$DASH" ]]; then
+        kubectl -n "$NS" create configmap dashboard-dynamo --from-file=dynamo-dashboard.json="$DASH" --dry-run=client -o yaml \
+          | yq '.metadata.labels.grafana_dashboard = "1"' | kapply
+        ok "Grafana dashboard: Dynamo $DV"
+      else
+        info "WARN no vendored Dynamo $DV dashboard ($DASH): copy .data of that release's grafana-dynamo-dashboard-configmap.yaml there"
+      fi
     fi
   fi
   kubectl -n "$NS" create configmap dashboard-bnk-inference --from-file="$ROOT/apps/observability/dashboards/bnk-inference.json" \
@@ -239,6 +254,10 @@ hup otel-scraper opentelemetry-collector "$OTC" "$OTEL_REPO" "$V/scraper.yaml" s
 render "$ROOT/apps/observability/values/dcgm.yaml" > "$V/dcgm.yaml"
 hup dcgm-exporter dcgm-exporter "$DCGM" https://nvidia.github.io/dcgm-exporter/helm-charts "$V/dcgm.yaml" dcgm
 
+# the backends accept traffic only from the pods that need them (manifests/netpol.yaml)
+render "$ROOT/apps/observability/manifests/netpol.yaml" | kapply
+ok "NetworkPolicies: OTLP gateway, Prometheus, Tempo and Grafana fenced"
+
 # 4. proof, not hope: BNK must answer the collector's mTLS scrape (a refused cert shows here, not later
 #    as an empty dashboard)
 if ! plan; then
@@ -251,13 +270,34 @@ if ! plan; then
   (( ${up:-0} > 0 )) || die "the collector accepted no scraped metrics in 3 min: kubectl -n $NS logs deploy/otel-scraper"
   ok "collector receiving scrapes ($up points so far)"
   if [[ "$MODE" == bundled ]]; then   # and BNK in particular, end to end: scrape -> OTLP -> Prometheus
+    # through port-forward: Prometheus is fenced (netpol), and port-forward is not pod-to-pod traffic
+    pf kps-prometheus 19090 9090
     for _ in $(seq 1 18); do
-      bnk="$(kubectl get --raw "/api/v1/namespaces/$NS/services/kps-prometheus:9090/proxy/api/v1/query?query=count(%7Bjob%3D%22bnk-tmm%22%7D)" 2>/dev/null \
+      bnk="$(curl -fsS -m 10 'http://127.0.0.1:19090/api/v1/query?query=count(%7Bjob%3D%22bnk-tmm%22%7D)' 2>/dev/null \
         | jq -r '.data.result[0].value[1] // 0')" || bnk=0
-      (( ${bnk:-0} > 0 )) && break; sleep 10
+      if (( ${bnk:-0} > 0 )); then break; fi; sleep 10
     done
     (( ${bnk:-0} > 0 )) || die "no BNK series in Prometheus after 3 min (mTLS scrape of f5-cne-core otel-collector-svc:9090)"
-    ok "BNK/TMM metrics in Prometheus over OTLP: $bnk series"
+    ok "BNK/TMM metrics in Prometheus over OTLP: $bnk series (scraper -> gateway -> Prometheus passes the fence)"
+    # Grafana reaches both datasources through the fence (admin credential read into a variable, never printed)
+    pf kps-grafana 13000 80
+    GA="$(kubectl -n "$NS" get secret grafana-admin -o jsonpath='{.data.admin-user}' | base64 -d):$(kubectl -n "$NS" get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d)"
+    for ds in prometheus tempo; do
+      st="$(curl -sS -m 20 -u "$GA" "http://127.0.0.1:13000/api/datasources/uid/$ds/health" 2>/dev/null | jq -r '.status // "?"')" || st="?"
+      [[ "$st" == OK ]] || die "Grafana datasource $ds is not healthy ($st): check manifests/netpol.yaml"
+    done
+    unset GA
+    ok "Grafana: Prometheus and Tempo datasources healthy"
   fi
+  # the fence holds: an unlabelled pod is dropped on the gateway (and, bundled, Prometheus and Tempo)
+  AGNHOST="$(tool agnhost_image)"
+  targets=("otel-collector:4317" "otel-collector:4318")
+  [[ "$MODE" != bundled ]] || targets+=("kps-prometheus:9090" "tempo:4317" "tempo:3200")
+  for t in "${targets[@]}"; do
+    r="$(kubectl -n "$NS" run "fence-$RANDOM" --rm -i --restart=Never --image="$AGNHOST" --command -- \
+      sh -c "/agnhost connect ${t%%:*}.$NS.svc:${t#*:} --timeout=5s 2>&1; echo rc=\$?" 2>/dev/null | grep -E 'rc=|TIMEOUT|REFUSED' | tr '\n' ' ')" || true
+    [[ "$r" == *TIMEOUT* ]] || die "fence: $t reachable from an unlabelled pod ($r)"
+  done
+  ok "fence: an unlabelled pod is dropped on ${targets[*]}"
 fi
 ok "observability ready: OTLP at otel-collector.$NS.svc:4317 (gRPC) and :4318 (HTTP)"

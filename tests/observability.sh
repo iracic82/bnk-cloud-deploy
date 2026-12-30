@@ -5,7 +5,8 @@
 #   bundled and external, gateway and scraper, plus cluster-file overrides reaching the chart.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-T="$(mktemp -d)"; chmod 755 "$T"; trap 'rm -rf "$T"' EXIT   # the collector image runs as non-root
+# inside the checkout, not /tmp: CI's yq is a snap, and a snap sees its own private /tmp
+T="$(mktemp -d "$ROOT/.obs-test.XXXXXX")"; chmod 755 "$T"; trap 'rm -rf "$T"' EXIT   # the collector image runs as non-root
 tool() { yq -r ".$1" releases/tools.yaml | sed 's/ *#.*//'; }
 OTC="$(tool otel_collector_chart)"; IMG="$(tool otel_collector_image)"; KPS="$(tool kube_prometheus_stack)"; TEMPO="$(tool tempo_chart)"
 OTEL_REPO=https://open-telemetry.github.io/opentelemetry-helm-charts
@@ -21,9 +22,9 @@ yq '.observability.mode = "external" | .observability.external = {"otlp_endpoint
 for m in bundled external; do
   apps/observability/install.sh --cluster "$T/$m.yaml" --print-collector-values > "$T/$m-all.yaml"
   for role in gateway scraper; do
-    i=0; [[ "$role" == scraper ]] && i=1
+    i=0; rel=otel-collector; if [[ "$role" == scraper ]]; then i=1; rel=otel-scraper; fi   # install.sh's release names
     yq "select(document_index == $i)" "$T/$m-all.yaml" > "$T/$m-$role.yaml"
-    helm template "otel-$role" opentelemetry-collector --repo "$OTEL_REPO" --version "$OTC" -n monitoring \
+    helm template "$rel" opentelemetry-collector --repo "$OTEL_REPO" --version "$OTC" -n monitoring \
       -f "$T/$m-$role.yaml" > "$T/$m-$role-rendered.yaml"
     yq 'select(.kind == "ConfigMap") | .data.relay' "$T/$m-$role-rendered.yaml" > "$T/$m-$role-config.yaml"; chmod 644 "$T/$m-$role-config.yaml"
     if docker run --rm -e MY_POD_IP=127.0.0.1 -e OTLP_AUTH=x -v "$T:/c:ro" -v "$T/bnk:/bnk:ro" "$IMG" \
@@ -45,14 +46,34 @@ grep -q 'api-key: ${env:OTLP_AUTH}' "$T/external-gateway-config.yaml" && ! grep 
 export PROM_STORAGE_GIB=50 PROM_CPU=500m PROM_MEM=2Gi PROM_MEM_LIM=6Gi TEMPO_RETENTION=168h TEMPO_CPU=500m TEMPO_MEM=1Gi TEMPO_MEM_LIM=4Gi TEMPO_WAL_GIB=10
 CLUSTER=t RETENTION=15d STORAGE_CLASS=bnk-gp3 bash -c 'source installer/lib/common.sh; render apps/observability/values/kps.yaml' > "$T/kps.yaml"
 TRACES_BUCKET=b AWS_REGION=us-east-1 bash -c 'source installer/lib/common.sh; render apps/observability/values/tempo.yaml' > "$T/tempo.yaml"
-if helm template kps kube-prometheus-stack --repo https://prometheus-community.github.io/helm-charts --version "$KPS" -n monitoring -f "$T/kps.yaml" \
-     | yq 'select(.kind == "Prometheus") | .spec.enableOTLPReceiver' | grep -qx true; then echo "ok  Prometheus renders with its OTLP receiver on"
+helm template kps kube-prometheus-stack --repo https://prometheus-community.github.io/helm-charts --version "$KPS" -n monitoring -f "$T/kps.yaml" > "$T/kps-r.yaml"
+if yq 'select(.kind == "Prometheus") | .spec.enableOTLPReceiver' "$T/kps-r.yaml" | grep -qx true; then echo "ok  Prometheus renders with its OTLP receiver on"
 else echo "FAIL kube-prometheus-stack render"; fail=1; fi
 if helm template tempo tempo --repo https://grafana-community.github.io/helm-charts --version "$TEMPO" -n monitoring -f "$T/tempo.yaml" > "$T/tempo-r.yaml" 2>"$T/tempo.err" \
    && ! grep -qi deprecat "$T/tempo.err" && yq -e 'select(.kind == "Service" and .metadata.name == "tempo")' "$T/tempo-r.yaml" >/dev/null \
    && yq -e 'select(.kind == "StatefulSet") | .spec.template.spec.serviceAccountName == "tempo"' "$T/tempo-r.yaml" >/dev/null; then
   echo "ok  Tempo renders, not deprecated, Service tempo, service account tempo (Pod Identity)"
 else echo "FAIL tempo render"; cat "$T/tempo.err"; fail=1; fi
+# every NetworkPolicy must select the pods it is meant for: a chart bump that renames labels would
+# otherwise leave a backend unfenced (or fence the wrong one) without any error
+NS=monitoring bash -c 'source installer/lib/common.sh; render apps/observability/manifests/netpol.yaml' > "$T/netpol.yaml"
+sel() { NAME="$1" yq -o=json -I=0 'select(.metadata.name == strenv(NAME)) | .spec.podSelector.matchLabels' "$T/netpol.yaml"; }
+covers() {   # policy, rendered file, workload kind, workload name: the policy's labels are a subset of the pod's
+  local want got; want="$(sel "$1")"
+  got="$(K="$3" N="$4" yq -o=json -I=0 'select(.kind == strenv(K) and .metadata.name == strenv(N)) | .spec.template.metadata.labels' "$2")"
+  jq -en --argjson w "$want" --argjson g "${got:-null}" '$g != null and ($w | to_entries | all(.value == $g[.key]))' >/dev/null
+}
+ok_np=1
+covers otlp-gateway-ingress "$T/bundled-gateway-rendered.yaml" Deployment otel-collector || { echo "FAIL netpol: gateway selector"; ok_np=0; }
+covers grafana-ingress "$T/kps-r.yaml" Deployment kps-grafana || { echo "FAIL netpol: grafana selector"; ok_np=0; }
+covers tempo-ingress "$T/tempo-r.yaml" StatefulSet tempo || { echo "FAIL netpol: tempo selector"; ok_np=0; }
+# Prometheus pods are made by the operator, labelled prometheus: <CR name> (prometheus-operator makeSelectorLabels)
+[[ "$(sel prometheus-ingress | jq -r .prometheus)" == "$(yq 'select(.kind == "Prometheus") | .metadata.name' "$T/kps-r.yaml")" ]] || { echo "FAIL netpol: prometheus selector"; ok_np=0; }
+# and the scraper must stay outside the gateway's selector, or it would fence itself out of nothing but match twice
+! covers otlp-gateway-ingress "$T/bundled-scraper-rendered.yaml" Deployment otel-scraper || { echo "FAIL netpol: gateway policy also selects the scraper"; ok_np=0; }
+if [[ "$ok_np" == 1 ]]; then echo "ok  NetworkPolicies select the gateway, Prometheus, Tempo and Grafana pods of the pinned charts"; else fail=1; fi
+jq -e '.panels | length > 0' apps/observability/dashboards/dynamo-*.json >/dev/null \
+  && echo "ok  vendored Dynamo dashboard parses" || { echo "FAIL vendored Dynamo dashboard"; fail=1; }
 yq -e '.panels | length > 0' apps/observability/dashboards/bnk-inference.json >/dev/null \
   && echo "ok  BNK inference dashboard parses" || { echo "FAIL dashboard JSON"; fail=1; }
 exit $fail

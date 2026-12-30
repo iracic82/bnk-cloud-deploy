@@ -83,7 +83,11 @@ Set `observability.mode` in the cluster file:
 Two collectors sit in front. The gateway takes OTLP from Dynamo and AIPerf, scales on CPU (HPA and
 PDB), and fans out to the backend. A single scraper reads BNK's TMM metrics over mTLS (a client
 certificate from the cluster's own CA), plus the vLLM workers, the Dynamo frontend, the F5 EPP and
-DCGM, and forwards them to the gateway. There is one scraper so no target is scraped twice. Sizes,
+DCGM, and forwards them to the gateway. There is one scraper so no target is scraped twice.
+NetworkPolicies fence the backends. Only Dynamo, the bench and the scraper can send OTLP. Only the
+gateway writes to Prometheus and Tempo, and only Grafana (plus Dynamo, for Prometheus) queries them.
+The install proves this from an unlabelled pod. Dashboards are vendored in the repo, so nothing
+fetched at install time reaches the API server. Sizes,
 replicas, retention and raw per-chart values are knobs in the cluster file. Chart versions are
 pinned in `releases/tools.yaml`, so a rebuild is reproducible and an upgrade is a reviewed one-line
 PR. `tests/observability.sh` renders every collector config through the pinned chart and runs the
