@@ -43,7 +43,12 @@ spec:
         containers:
         - name: main
           image: ${IMG_VLLM}
-          env: [{name: VLLM_USE_RUST_FRONTEND, value: "1"}]
+          # vLLM closes an idle keep-alive connection after VLLM_HTTP_TIMEOUT_KEEP_ALIVE s (default 5;
+          # v0.32.0 rust/src/server/src/config.rs, read by the Rust frontend in rust/src/cmd/src/cli.rs).
+          # A pooling client (aiperf's aiohttp keeps idle sockets 15 s, TMM keeps a server-side pool) that
+          # reuses a socket vLLM just closed fails that request with "Server disconnected" (run 52759276813:
+          # 2 of 200 bnk-rr requests at c16). The server must hold idle connections longer than any client.
+          env: [{name: VLLM_USE_RUST_FRONTEND, value: "1"}, {name: VLLM_HTTP_TIMEOUT_KEEP_ALIVE, value: "620"}]
           startupProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 180}
           readinessProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3}
           livenessProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6}

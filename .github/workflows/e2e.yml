@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       cluster: {description: "clusters/<name>.yaml", required: true}
-      bench: {description: "bench workloads (empty = none)", required: false, default: "smoke prefix"}
-      sweep: {description: "targets that get the concurrency sweep (empty = none)", required: false, default: "bnk-rr bnk-epp"}
+      bench: {description: "bench workloads, or none (an empty value means the default)", required: false, default: "smoke prefix"}
+      sweep: {description: "targets that get the concurrency sweep, or none (an empty value means the default)", required: false, default: "bnk-rr bnk-epp"}
       production: {description: "production benchmark reps (empty = skip; 5 = about 2.5 h of GPU time)", required: false, default: ""}
       gpu: {description: "run the GPU stages (Dynamo + bench)", type: boolean, default: true}
       teardown: {description: "destroy the cluster at the end (separate job, bnk-eks-destroy approval)", type: boolean, default: false}
@@ -57,7 +57,7 @@ jobs:
         with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 21600}
       - name: validate inputs
         id: validate
-        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench }}", SWEEP: "${{ inputs.sweep }}", PROD: "${{ inputs.production }}"}
+        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench != 'none' && inputs.bench || '' }}", SWEEP: "${{ inputs.sweep != 'none' && inputs.sweep || '' }}", PROD: "${{ inputs.production }}"}
         run: |
           [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
           for w in $BENCH; do [[ "$w" =~ ^(smoke|prefix|sweep)$ ]] || { echo "::error::unknown workload '$w'"; exit 1; }; done
@@ -72,8 +72,9 @@ jobs:
       - name: e2e
         env:
           F: "${{ inputs.cluster }}"
-          BENCH: "${{ inputs.bench }}"
-          SWEEP: "${{ inputs.sweep }}"
+          # none = skip: GitHub turns an empty dispatch input into its default (run 52759276813)
+          BENCH: "${{ inputs.bench != 'none' && inputs.bench || '' }}"
+          SWEEP: "${{ inputs.sweep != 'none' && inputs.sweep || '' }}"
           PROD: "${{ inputs.production }}"
           GPU: "${{ inputs.gpu }}"
           INSTALLER: "${{ vars.BNK_INSTALLER == 'pipeline' && 'pipeline' || 'argocd' }}"

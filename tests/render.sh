@@ -83,4 +83,13 @@ bad=0; grep -qE "$leak" <<<"$got" && bad=1
 for k in "${keep[@]}"; do grep -qF "$k" <<<"$got" || bad=1; done
 if (( bad )); then echo "FAIL installer redact:"; echo "$got"; fail=1
 else echo "ok  installer diagnostics redact secrets (auth schemes, JSON at 3 escape levels, unterminated, PEM, FAR-derived auth, literals)"; fi
+# vLLM must hold idle keep-alive connections longer than any pooling client (aiohttp 15 s, TMM's pool),
+# or a reused socket it just closed fails the request (run 52759276813). And "none" must reach e2e.sh as
+# empty: GitHub replaces an empty dispatch input with the default.
+ka="$(render "$ROOT/apps/dynamo/manifests/dgd.yaml" | yq -r '.. | select(has("name") and .name == "VLLM_HTTP_TIMEOUT_KEEP_ALIVE") | .value' 2>/dev/null | head -1)"
+if [[ "$ka" =~ ^[0-9]+$ ]] && (( ka > 60 )); then echo "ok  vLLM keep-alive ${ka}s outlives pooling clients"
+else echo "FAIL dgd.yaml: VLLM_HTTP_TIMEOUT_KEEP_ALIVE is '${ka}', want > 60"; fail=1; fi
+n="$(grep -oE "inputs\.(bench|sweep) != 'none' && inputs\.(bench|sweep) \|\| ''" "$ROOT/.github/workflows/e2e.yml" | wc -l)"
+if [[ "$n" == 4 ]]; then echo "ok  e2e.yml maps bench/sweep none to empty in validate and e2e"
+else echo "FAIL e2e.yml: bench/sweep none mapping found $n times, want 4"; fail=1; fi
 exit $fail
