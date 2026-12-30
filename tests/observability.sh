@@ -38,6 +38,17 @@ hpa="$(yq 'select(.kind == "HorizontalPodAutoscaler") | .spec.minReplicas + "-" 
 [[ "$hpa" == 3-9 ]] && echo "ok  gateway HPA follows the cluster file (3..9)" || { echo "FAIL gateway HPA: got '$hpa', want 3-9"; fail=1; }
 n="$(yq 'select(.kind == "HorizontalPodAutoscaler") | .kind' "$T/external-scraper-rendered.yaml" | grep -c . || true)"
 [[ "$n" == 0 ]] && echo "ok  scraper has no HPA (one scraper, no duplicate scrapes)" || { echo "FAIL scraper must not autoscale"; fail=1; }
+# install.sh reads the scraper's own metrics over port-forward, which dials the pod's loopback: the chart's
+# default binds them to the pod IP only, so the scraper must listen on 0.0.0.0 (production run 52733612355)
+for m in bundled external; do
+  h="$(yq '.service.telemetry.metrics.readers[0].pull.exporter.prometheus | .host + ":" + (.port | tostring)' "$T/$m-scraper-config.yaml")"
+  [[ "$h" == 0.0.0.0:8888 ]] && echo "ok  $m scraper serves its own metrics on 0.0.0.0:8888 (port-forward reaches it)" \
+    || { echo "FAIL $m scraper telemetry listens on '$h', want 0.0.0.0:8888"; fail=1; }
+done
+# EKS lets the control plane reach nodes only on 443, 10250 and webhook ports, so an API-server service proxy
+# read of a pod port never arrives; checks go through port-forward (kubelet) instead
+! grep -nE 'get --raw[^|]*/proxy' "$ROOT"/apps/*/install.sh && echo "ok  no check reads a pod through the API-server proxy" \
+  || { echo "FAIL an API-server proxy read is back (see the line above): use pf"; fail=1; }
 grep -q 'api-key: ${env:OTLP_AUTH}' "$T/external-gateway-config.yaml" && ! grep -q 'otlp-auth' "$T/external-gateway-config.yaml" \
   && echo "ok  external credential comes from the Secret at run time, never the config" || { echo "FAIL external auth header"; fail=1; }
 

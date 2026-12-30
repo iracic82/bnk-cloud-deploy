@@ -115,6 +115,9 @@ J
   exporters:
     otlp_grpc/gateway: {endpoint: "otel-collector.$NS.svc:4317", tls: {insecure: true}}
   service:
+    # The chart binds the collector's own metrics to \${env:MY_POD_IP}:8888 only (chart 0.185.0 values),
+    # which kubectl port-forward cannot reach: it dials the pod's loopback. 0.0.0.0 serves both.
+    telemetry: {metrics: {readers: [{pull: {exporter: {prometheus: {host: 0.0.0.0, port: 8888}}}}]}}
     pipelines:
       metrics: {receivers: [prometheus], processors: [memory_limiter, resource/cluster, batch], exporters: [otlp_grpc/gateway]}
       traces: null
@@ -266,13 +269,21 @@ hup dcgm-exporter dcgm-exporter "$DCGM" https://nvidia.github.io/dcgm-exporter/h
 # 4. proof, not hope: BNK must answer the collector's mTLS scrape (a refused cert shows here, not later
 #    as an empty dashboard)
 if ! plan; then
-  # the collector image has no shell: read its own metrics through the API server's service proxy
+  # the collector image has no shell: read its own metrics over port-forward (through the kubelet, port
+  # 10250). Not the API server's service proxy: on EKS the control plane may reach nodes only on 443, 10250
+  # and webhook ports (terraform-aws-eks 21.31.0 node SG rules), so a proxy read of :8888 never arrives
+  # and the check counted 0 whatever the scraper did (production run 52733612355, 2026-12-30).
+  pf otel-scraper 8888
   for _ in $(seq 1 18); do
-    up="$(kubectl get --raw "/api/v1/namespaces/$NS/services/otel-scraper:8888/proxy/metrics" 2>/dev/null \
+    up="$(curl -fsS -m 10 "http://127.0.0.1:$PF_PORT/metrics" 2>/dev/null \
       | awk '/^otelcol_receiver_accepted_metric_points/ && /receiver="prometheus"/ {s+=$NF} END {printf "%d", s}')" || up=0
     (( ${up:-0} > 0 )) && break; sleep 10
   done
-  (( ${up:-0} > 0 )) || die "the collector accepted no scraped metrics in 3 min: kubectl -n $NS logs deploy/otel-scraper"
+  if (( ${up:-0} == 0 )); then   # the cluster is gone by the time anyone reads the job log: put the evidence in it
+    kubectl -n "$NS" get pods -l app.kubernetes.io/instance=otel-scraper -o wide 2>&1 | sed 's/^/    /' >&2 || true
+    kubectl -n "$NS" logs deploy/otel-scraper --tail=40 2>&1 | sed 's/^/    /' >&2 || true
+    die "the collector accepted no scraped metrics in 3 min (scraper pods and last 40 log lines above)"
+  fi
   ok "collector receiving scrapes ($up points so far)"
   if [[ "$MODE" == bundled ]]; then   # and BNK in particular, end to end: scrape -> OTLP -> Prometheus
     # through port-forward: Prometheus is fenced (netpol), and port-forward is not pod-to-pod traffic
