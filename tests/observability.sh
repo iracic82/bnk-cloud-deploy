@@ -57,6 +57,7 @@ else echo "FAIL tempo render"; cat "$T/tempo.err"; fail=1; fi
 # every NetworkPolicy must select the pods it is meant for: a chart bump that renames labels would
 # otherwise leave a backend unfenced (or fence the wrong one) without any error
 NS=monitoring bash -c 'source installer/lib/common.sh; render apps/observability/manifests/netpol.yaml' > "$T/netpol.yaml"
+if grep -q '\${' "$T/netpol.yaml"; then echo "FAIL netpol: unresolved variable"; fail=1; fi
 sel() { NAME="$1" yq -o=json -I=0 'select(.metadata.name == strenv(NAME)) | .spec.podSelector.matchLabels' "$T/netpol.yaml"; }
 covers() {   # policy, rendered file, workload kind, workload name: the policy's labels are a subset of the pod's
   local want got; want="$(sel "$1")"

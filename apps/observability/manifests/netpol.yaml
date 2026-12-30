@@ -21,14 +21,18 @@ spec:   # OTLP in: Dynamo's traces, AIPerf's client metrics, the scraper's forwa
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: prometheus-ingress, namespace: ${NS}}
-spec:   # writes only from the gateway (OTLP); queries from Grafana and Dynamo's operator and planner
+spec:   # writes only from the gateway (OTLP); queries from Grafana and a Dynamo planner
   podSelector: {matchLabels: {prometheus: kps-prometheus}}
   policyTypes: [Ingress]
   ingress:
   - from:
     - podSelector: {matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: otel-collector}}
     - podSelector: {matchLabels: {app.kubernetes.io/name: grafana, app.kubernetes.io/instance: kps}}
+    # Dynamo injects PROMETHEUS_ENDPOINT into its component pods; only a planner queries it (component
+    # type "planner", Dynamo 1.8.0 deploy/operator/internal/consts/consts.go). Namespace AND pod in one
+    # entry, so workers and the frontend stay out. The graph in apps/dynamo runs no planner today.
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: dynamo}}
+      podSelector: {matchLabels: {nvidia.com/dynamo-component-type: planner}}
     ports: [{port: 9090}]
 ---
 apiVersion: networking.k8s.io/v1
