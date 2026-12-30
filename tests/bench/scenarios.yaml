@@ -25,3 +25,33 @@ thresholds:                    # reconcile.py fails the run when one is exceeded
   output_tokens_diff_pct: 1.0  # client-counted vs server generation_tokens
   itl_vs_chunk_diff_pct: 10.0  # client inter_chunk_latency vs server inter_token_latency
   error_rate_pct: 0.0
+
+# tests/bench/production.sh: the numbers you can quote. Every value here is a default; production.sh
+# flags override the common ones (--reps, --targets, --workloads, --rates, --duration).
+production:
+  reps: 5             # each cell measured 5 times; reported as mean, spread and 95% confidence interval
+  order_seed: 20261230 # paths are shuffled per rep with this seed, reps interleaved: drift hits every path alike
+  cooldown_s: 10      # idle between cells, so one cell's queue never spills into the next
+  slo:                # AIPerf --goodput tags, ms: a request is "good" only if it meets all of them
+    time_to_first_token: 500
+    inter_token_latency: 50
+  slo_attainment: 0.95 # capacity = highest offered rate at which >= 95% of requests are good
+  warmup_s: 20
+  grace_s: 60
+  common: [--endpoint-type, chat, --streaming, --extra-inputs, "ignore_eos:true"]   # ignore_eos: output length is what was asked, so runs compare
+  targets: [direct, bnk-rr, bnk-epp, dynamo-frontend]
+  workloads:          # closed loop: fixed concurrency, compares paths at the same load
+    mixed:            # 60% chat turns, 30% RAG-sized prompts, 10% long documents (ISL|sd,OSL|sd:%)
+      duration_s: 120
+      args: [--concurrency, "16", --seq-dist, "256|64,256|64:60;2048|256,256|64:30;4096|512,512|128:10"]
+    prefix:           # many users, 8 long shared system prompts: what KV-aware routing is for
+      duration_s: 120
+      args: [--concurrency, "16", --num-prefix-prompts, "8", --prefix-prompt-length, "2048",
+             --synthetic-input-tokens-mean, "256", --synthetic-input-tokens-stddev, "64",
+             --output-tokens-mean, "128", --output-tokens-stddev, "32"]
+  capacity:           # open loop: Poisson arrivals at each offered rate (req/s) -> goodput -> SLO capacity
+    targets: [bnk-epp, bnk-rr]
+    rates: [0.25, 0.5, 1, 1.5, 2, 3]
+    reps: 1
+    duration_s: 90
+    args: [--arrival-pattern, poisson, --seq-dist, "256|64,256|64:60;2048|256,256|64:30;4096|512,512|128:10"]

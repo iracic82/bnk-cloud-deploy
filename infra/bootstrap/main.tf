@@ -109,7 +109,7 @@ resource "aws_iam_role_policy_attachment" "plan_ro" {
 resource "aws_iam_role" "apply" {
   name                 = "bnk-cloud-deploy-gha-apply"
   assume_role_policy   = data.aws_iam_policy_document.trust_apply.json
-  max_session_duration = 14400 # e2e: EKS create + BNK + GPU window + bench + teardown (e2e.yml asks for 14400)
+  max_session_duration = 21600 # e2e with the production benchmark: up to 6 h (e2e.yml asks for 21600)
 }
 
 # state access for both roles (plan also takes the lock: terraform plan locks state)
@@ -230,6 +230,16 @@ data "aws_iam_policy_document" "apply" {
     actions   = ["iam:Get*", "iam:List*", "iam:CreateServiceLinkedRole"]
     resources = ["*"]
   }
+  # Each cluster's trace bucket (platforms/eks/terraform/observability.tf, observability.mode bundled):
+  # only buckets named <prefix>-*-traces-<account>, so the pipeline still cannot touch any other bucket.
+  statement {
+    sid     = "ClusterTraceBuckets"
+    actions = ["s3:*"]
+    resources = [
+      "arn:${local.arn}:s3:::${var.name_prefix}-*-traces-${local.account}",
+      "arn:${local.arn}:s3:::${var.name_prefix}-*-traces-${local.account}/*",
+    ]
+  }
   statement {
     sid       = "PassOnlyPrefixedRoles"
     actions   = ["iam:PassRole"]
@@ -275,6 +285,12 @@ resource "aws_iam_policy" "boundary" {
       {
         Sid       = "NoIam", Effect = "Deny", Action = "iam:*", Resource = "*"
         Condition = { StringNotEquals = { "iam:AWSServiceName" = "elasticloadbalancing.amazonaws.com" } }
+      },
+      # Tempo (observability.mode bundled) reads and writes its own cluster's trace bucket, nothing else in S3
+      {
+        Sid      = "TraceBucketsOnly", Effect = "Allow",
+        Action   = ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging", "s3:PutObjectTagging"]
+        Resource = ["arn:${local.arn}:s3:::${var.name_prefix}-*-traces-${local.account}", "arn:${local.arn}:s3:::${var.name_prefix}-*-traces-${local.account}/*"]
       },
       { Sid = "NoOrgOrAccount", Effect = "Deny", Action = ["organizations:*", "account:*"], Resource = "*" },
     ]

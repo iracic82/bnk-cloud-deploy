@@ -1,0 +1,37 @@
+# kube-prometheus-stack for apps/observability (mode bundled). Prometheus takes everything over OTLP
+# from the collector (enableOTLPReceiver); it scrapes only the cluster itself (kube-state-metrics,
+# node-exporter, kubelet). Grafana reads Prometheus and Tempo; it is reached by port-forward only.
+fullnameOverride: kps
+alertmanager: {enabled: false}   # rules evaluate and show in Grafana; wire a receiver per customer
+kubeEtcd: {enabled: false}        # EKS: managed control plane, not scrapeable
+kubeControllerManager: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeProxy: {enabled: false}
+prometheusOperator:
+  nodeSelector: {bnk-cloud-deploy/role: system}
+kube-state-metrics:
+  nodeSelector: {bnk-cloud-deploy/role: system}
+prometheus:
+  prometheusSpec:
+    nodeSelector: {bnk-cloud-deploy/role: system}
+    enableOTLPReceiver: true
+    otlp:
+      # keep the service-level resource attributes as labels, so a series says which pod and path it came from
+      promoteResourceAttributes: [k8s.cluster.name, k8s.namespace.name, k8s.pod.name, bench.target, bench.workload, bench.rep, bench.run]
+    retention: ${RETENTION}
+    resources: {requests: {cpu: "${PROM_CPU}", memory: "${PROM_MEM}"}, limits: {memory: "${PROM_MEM_LIM}"}}
+    externalLabels: {cluster: ${CLUSTER}}
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    storageSpec:
+      volumeClaimTemplate:
+        spec: {storageClassName: ${STORAGE_CLASS}, accessModes: [ReadWriteOnce], resources: {requests: {storage: ${PROM_STORAGE_GIB}Gi}}}
+grafana:
+  nodeSelector: {bnk-cloud-deploy/role: system}
+  admin: {existingSecret: grafana-admin, userKey: admin-user, passwordKey: admin-password}
+  service: {type: ClusterIP}
+  sidecar:
+    dashboards: {enabled: true, label: grafana_dashboard, labelValue: "1", searchNamespace: monitoring}
+  additionalDataSources:
+  - {name: Tempo, uid: tempo, type: tempo, access: proxy, url: "http://tempo.monitoring.svc:3200"}

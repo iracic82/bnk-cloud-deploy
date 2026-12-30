@@ -11,3 +11,10 @@ awscli: 2.44.8
 argocd_chart: 10.20.14
 runner_image: ghcr.io/iracic82/bnk-cloud-deploy-runner
 agnhost_image: registry.k8s.io/e2e-test-images/agnhost:2.53 # NetworkPolicy fence probe in apps/dynamo (agnhost connect)
+# Observability (apps/observability, cluster file .observability). helm search repo, 2026-12-30
+kube_prometheus_stack: 96.13.1 # Prometheus (native OTLP receiver) + Grafana + operator CRDs
+otel_collector_chart: 0.185.0 # open-telemetry/opentelemetry-collector, app 0.167.0
+otel_collector_image: otel/opentelemetry-collector-contrib:0.167.0
+tempo_chart: 3.2.2 # grafana-community/tempo (single binary, Tempo 3.1.2), traces in S3. grafana/tempo* charts are deprecated (moved
+  # to grafana-community); tempo-distributed 4.x needs Kafka, so scale-out tracing goes to an external OTLP backend
+dcgm_exporter_chart: 4.10.0 # gpu-helm-charts/dcgm-exporter: GPU metrics on the GPU nodes

@@ -24,9 +24,9 @@ aws:
   gpu_nodes:
     enabled: false # switched on only for the inference test window, then off again
     count: 2 # 2 workers: routing and prefix-affinity are only measurable with more than one
-    instance_types:
-      - g6.xlarge
-      - g5.xlarge
+    instance_types: # Qwen3-8B: 15.3 GiB bf16 weights on a 24 GB GPU; 2xlarge for the 32 GiB host RAM it loads through
+      - g6.2xlarge
+      - g5.2xlarge
     azs:
       - us-east-1a
   api_allowed_cidrs:
@@ -34,8 +34,28 @@ aws:
   api_public_open_ack: true # lab: laptop on VPN + GitHub-hosted runners have no fixed IP. Production: runner/admin CIDRs only
 inference:
   epp_namespaces: [dynamo]
-  model: Qwen/Qwen3-0.6B
+  model: Qwen/Qwen3-8B # ungated, Apache-2.0; 144 KiB KV cache per token
+  max_model_len: 8192 # ~3.5 GiB KV left at 0.90 on a 24 GB card (~25k tokens per worker): the cache fills under load
+  gpu_memory_utilization: 0.90
   vips:
     epp: 110
     frontend: 111
     rr: 112
+observability: # apps/observability: one OTLP collector; what is behind it is the choice below
+  mode: bundled # off | bundled (Prometheus, Grafana, Tempo in-cluster) | external (your OTLP backend)
+  retention: 15d # bundled Prometheus retention
+  # Every size below is optional; the defaults are shown. Raise them for a busy production cluster.
+  # scrape_interval: 15s
+  # collector: {replicas: 2, cpu: 500m, memory: 1Gi, memory_limit: 2Gi, autoscale: {max_replicas: 6, target_cpu_pct: 70}}
+  # prometheus: {storage_gib: 50, cpu: 500m, memory: 2Gi, memory_limit: 6Gi}
+  # tempo: {retention_days: 7, cpu: 500m, memory: 1Gi, memory_limit: 4Gi, wal_gib: 10} # traces in S3 (terraform); scales up, not out
+  # values: # raw Helm values per release, merged last (anything the chart supports)
+  #   kps: {grafana: {persistence: {enabled: true}}}
+  #   gateway: {}   # the OTLP gateway collector
+  #   scraper: {}   # the scraping collector
+  #   tempo: {}
+  #   dcgm: {}
+  # external: # mode external, or alongside bundled: the collector also forwards everything here
+  #   otlp_endpoint: https://otlp.example.com # OTLP/HTTP base URL (Grafana Cloud, Datadog, Elastic, ...)
+  #   auth_header: Authorization # the header your backend wants (Authorization, api-key, dd-api-key, x-honeycomb-team, ...)
+  #   auth_secret: otlp-auth # Secret in namespace monitoring, key "value": the header's value (never in git)

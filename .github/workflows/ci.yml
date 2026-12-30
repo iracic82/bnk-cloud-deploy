@@ -15,7 +15,7 @@ jobs:
           sudo snap install yq
           sudo apt-get install -y shellcheck gettext-base jq >/dev/null
       - name: shellcheck
-        run: shellcheck -x -S warning installer/install.sh installer/lib/*.sh installer/phases/*/*.sh ci/*.sh scripts/*.sh tests/bench/*.sh tests/*.sh
+        run: shellcheck -x -S warning installer/install.sh installer/lib/*.sh installer/phases/*/*.sh ci/*.sh scripts/*.sh tests/bench/*.sh tests/*.sh apps/*/install.sh
       - name: terraform fmt + validate
         run: |
           terraform fmt -check -recursive
@@ -27,3 +27,11 @@ jobs:
         with: {scan-type: config, scan-ref: ., severity: "HIGH,CRITICAL", exit-code: "0"}
       - name: render tests
         run: tests/render.sh
+      - name: benchmark statistics (aggregate.py on cells with known answers)
+        run: python3 tests/bench/test_aggregate.py
+      - id: v
+        run: echo "helm=$(yq -r .helm releases/tools.yaml | sed 's/ *#.*//')" >> "$GITHUB_OUTPUT"
+      - uses: azure/setup-helm@v4
+        with: {version: "${{ steps.v.outputs.helm }}"}
+      - name: observability (every collector config through the pinned chart and the collector's own validate)
+        run: tests/observability.sh

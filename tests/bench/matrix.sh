@@ -7,14 +7,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 WL="smoke prefix"; SWEEP="bnk-rr bnk-epp"
 while [[ $# -gt 0 ]]; do case "$1" in --cluster) F=$2; shift 2;; --workloads) WL=$2; shift 2;; --sweep) SWEEP=$2; shift 2;;
   *) echo "unknown $1"; exit 2;; esac; done
-N="$(yq -r .name "$F")"; R="$(yq -r .aws.region "$F")"; MODEL="$(yq -r .inference.model "$F")"
-EXT="$(aws ssm get-parameter --region "$R" --name "/bnk-cloud-deploy/$N/facts" --query Parameter.Value --output text | jq -r .subnets.ext.cidr)"; P="${EXT%.*/*}"
-declare -A URL=(
-  [direct]="http://vllm-worker-direct.dynamo.svc:8000"
-  [bnk-rr]="http://$P.$(yq -r '.inference.vips.rr // 112' "$F")"
-  [bnk-epp]="http://$P.$(yq -r .inference.vips.epp "$F")"
-  [dynamo-frontend]="http://$P.$(yq -r .inference.vips.frontend "$F")"
-)
+MODEL="$(yq -r .inference.model "$F")"
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
+declare -A URL; bench_urls "$F"
 SCRAPE=(--scrape "dynamo:nvidia.com/dynamo-component-type=worker:8000")
 FAILED=()
 run() { echo "=== $1 $2"; "$HERE/run.sh" --target "$1" --workload "$2" --url "${URL[$1]}" --model "$MODEL" "${SCRAPE[@]}" || FAILED+=("$1/$2"); }

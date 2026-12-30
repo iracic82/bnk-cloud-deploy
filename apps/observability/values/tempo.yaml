@@ -1,0 +1,15 @@
+# Tempo (grafana-community/tempo, single binary) for apps/observability (mode bundled): Dynamo's traces
+# arrive from the gateway collector over OTLP; blocks go to the cluster's S3 trace bucket
+# (platforms/eks/terraform/observability.tf) through EKS Pod Identity on the service account "tempo".
+# It scales up (cpu, memory), not out: Tempo 3's scale-out mode needs Kafka. For more, use
+# observability.external and your own tracing backend.
+nodeSelector: {bnk-cloud-deploy/role: system}
+serviceAccount: {create: true, name: tempo}
+persistence: {enabled: true, storageClassName: bnk-gp3, size: ${TEMPO_WAL_GIB}Gi}   # WAL only; blocks are in S3
+tempo:
+  retention: "${TEMPO_RETENTION}"
+  resources: {requests: {cpu: "${TEMPO_CPU}", memory: "${TEMPO_MEM}"}, limits: {memory: "${TEMPO_MEM_LIM}"}}
+  storage:
+    trace:
+      backend: s3
+      s3: {bucket: "${TRACES_BUCKET}", endpoint: "s3.${AWS_REGION}.amazonaws.com", region: "${AWS_REGION}"}

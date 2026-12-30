@@ -1,0 +1,6 @@
+# DCGM exporter on the GPU nodes only; the collector scrapes the pods (no ServiceMonitor), so GPU
+# metrics reach every backend over the same OTLP path as everything else.
+nodeSelector: {bnk-cloud-deploy/role: gpu}
+tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+serviceMonitor: {enabled: false}
+resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}

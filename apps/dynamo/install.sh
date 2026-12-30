@@ -8,6 +8,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 trap 'printf "  ✗ failed: %s:%s: %s\n" "${BASH_SOURCE[0]#"$ROOT"/}" "$LINENO" "$BASH_COMMAND" >&2' ERR
 DRY_RUN=0; UNINSTALL=0; export DRY_RUN   # read by plan() in common.sh
+# shellcheck disable=SC2034  # CLUSTER_FILE is read by cl() in common.sh
 while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --plan) DRY_RUN=1; shift;;
   --uninstall) UNINSTALL=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
 [[ "$DRY_RUN$UNINSTALL" == 11 ]] && { echo "--plan and --uninstall together: a plan never deletes"; exit 2; }
@@ -15,8 +16,12 @@ while [[ $# -gt 0 ]]; do case "$1" in --cluster) CLUSTER_FILE=$2; shift 2;; --pl
 source "$ROOT/installer/lib/common.sh"
 REL="$ROOT/releases/dynamo/$(cl .dynamo).yaml"; [[ -f "$REL" ]] || die "no release file $REL"
 dy() { yq -r "$1" "$REL"; }
-export CLUSTER NS=dynamo DYNAMO_VERSION MODEL BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND VIP_RR REPLAY_PORT_MINUS REPLAY_PORT_PLUS
+export CLUSTER NS=dynamo DYNAMO_VERSION MODEL MAX_MODEL_LEN GPU_MEM_UTIL OTEL_ENABLED OTEL_GRPC_ENDPOINT BLOCK_SIZE REPLAY_PORT WORKERS IMG_FRONTEND IMG_SIDECAR IMG_VLLM VIP_EPP VIP_FRONTEND VIP_RR REPLAY_PORT_MINUS REPLAY_PORT_PLUS
 CLUSTER="$(cl .name)"; DYNAMO_VERSION="$(dy .version)"; MODEL="$(cl .inference.model)"
+MAX_MODEL_LEN="$(cl '.inference.max_model_len // 4096')"; GPU_MEM_UTIL="$(cl '.inference.gpu_memory_utilization // 0.85')"
+# apps/observability runs first when .observability.mode is not off: its collector takes the traces
+OBS_MODE="$(cl '.observability.mode // "off"')"; OTEL_ENABLED=false; OTEL_GRPC_ENDPOINT=""
+if [[ "$OBS_MODE" != off ]]; then OTEL_ENABLED=true; OTEL_GRPC_ENDPOINT="http://otel-collector.monitoring.svc:4317"; fi
 BLOCK_SIZE="$(dy .f5epp.block_size)"; REPLAY_PORT="$(dy .f5epp.zmq_replay_port)"; REPLAY_PORT_MINUS=$((REPLAY_PORT-1)); REPLAY_PORT_PLUS=$((REPLAY_PORT+1)); WORKERS="$(cl '.aws.gpu_nodes.count')"
 IMG_FRONTEND="$(dy .images.frontend)"; IMG_SIDECAR="$(dy .images.sidecar)"; IMG_VLLM="$(dy .images.vllm)"
 REGION="$(cl .aws.region)"
@@ -63,7 +68,10 @@ if plan; then ok "plan: NVIDIA device plugin $DP"; else ok "NVIDIA device plugin
 # 2. Dynamo platform (operator, cluster-wide; NATS/etcd stay off in 1.8, events over ZMQ)
 if plan; then ok "plan: would install dynamo-platform $(dy .platform_chart_version)"
 else
-  helm upgrade --install dynamo-platform "$(dy .platform_chart)" -n dynamo-system --create-namespace --wait --timeout 10m >/dev/null
+  # With the Prometheus CRDs present (apps/observability ran first) the chart creates its PodMonitors
+  # itself (.Capabilities check in its operator/templates/prometheus.yaml); the endpoint feeds the planner.
+  PROM=(); if [[ "$OBS_MODE" == bundled ]]; then PROM=(--set "dynamo-operator.dynamo.metrics.prometheusEndpoint=http://kps-prometheus.monitoring.svc:9090"); fi
+  helm upgrade --install dynamo-platform "$(dy .platform_chart)" -n dynamo-system --create-namespace "${PROM[@]}" --wait --timeout 10m >/dev/null
   wait_crd dynamographdeployments.nvidia.com; ok "dynamo-platform $(dy .platform_chart_version)"
 fi
 

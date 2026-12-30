@@ -22,5 +22,6 @@ resource "aws_ssm_parameter" "facts" {
     tmm_instance_id     = one(data.aws_instances.tmm.ids)
     controller_role_arn = aws_iam_role.cne_controller.arn
     installer_role_arn  = aws_iam_role.installer.arn
+    traces_bucket       = local.obs_bundled ? aws_s3_bucket.traces[0].bucket : ""
   })
 }

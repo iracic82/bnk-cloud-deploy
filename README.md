@@ -18,6 +18,7 @@ platforms/eks/terraform   VPC, EKS, TMM node + data-path ENI, IRSA roles, facts 
 platforms/eks/manifests   CNEInstance (AWS cloud mode), Infra, cloud-network-mapping, NAD
 installer/                14 converging phases; the same code runs in CI or as an Argo CD hook Job
 argocd/                   the Application and hook Job that install BNK GitOps-style
+apps/observability/       OTLP collectors, plus Prometheus, Grafana and Tempo (bundled) or your backend (external)
 tests/                    render tests, smoke test through a TMM VIP, AIPerf + iperf3 benchmarks
 ```
 
@@ -57,3 +58,33 @@ tokens, per-chunk vs per-token latency (they differ under speculative decoding),
 network + TMM + endpoint-picker cost), prefix-cache hit rate and per-pod routing share. Compare
 `direct` (no BNK), `bnk-rr` (round robin) and `bnk-epp` (F5 Endpoint Picker). `tests/bench/iperf3.sh`
 measures raw L4 throughput through TMM against a pod-to-pod baseline.
+
+`tests/bench/production.sh` produces the numbers to quote. Every path and workload runs 5 times by
+default. The reps are interleaved and the path order is shuffled per rep with a fixed seed, so slow
+drift hits every path alike. Each cell has a warm-up, a fixed steady state and a grace period.
+Requests count as good only when they meet the SLO, by default TTFT 500 ms and ITL 50 ms (AIPerf
+goodput). A Poisson open-loop sweep then finds each path's SLO capacity: the highest offered rate at
+which 95% of requests stay within the SLO. `aggregate.py` reports means with 95% confidence intervals
+and a Welch test for EPP against round robin and against direct. A difference counts only when its
+interval excludes zero. Every setting lives in `tests/bench/scenarios.yaml` (`production:`). In CI,
+set the e2e input `production` to the number of reps.
+
+## Observability
+
+Set `observability.mode` in the cluster file:
+
+- `off`: nothing is installed.
+- `bundled`: kube-prometheus-stack with its OTLP receiver, Grafana with a BNK inference dashboard and
+  the Dynamo one, Tempo storing traces in a per-cluster S3 bucket (Pod Identity, lifecycle-expired),
+  and the DCGM exporter.
+- `external`: everything is sent over OTLP/HTTP to your endpoint, with the credential read from a
+  Secret at run time.
+
+Two collectors sit in front. The gateway takes OTLP from Dynamo and AIPerf, scales on CPU (HPA and
+PDB), and fans out to the backend. A single scraper reads BNK's TMM metrics over mTLS (a client
+certificate from the cluster's own CA), plus the vLLM workers, the Dynamo frontend, the F5 EPP and
+DCGM, and forwards them to the gateway. There is one scraper so no target is scraped twice. Sizes,
+replicas, retention and raw per-chart values are knobs in the cluster file. Chart versions are
+pinned in `releases/tools.yaml`, so a rebuild is reproducible and an upgrade is a reviewed one-line
+PR. `tests/observability.sh` renders every collector config through the pinned chart and runs the
+collector's own `validate` on it.

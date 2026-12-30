@@ -9,6 +9,7 @@ on:
       cluster: {description: "clusters/<name>.yaml", required: true}
       bench: {description: "bench workloads (empty = none)", required: false, default: "smoke prefix"}
       sweep: {description: "targets that get the concurrency sweep (empty = none)", required: false, default: "bnk-rr bnk-epp"}
+      production: {description: "production benchmark reps (empty = skip; 5 = about 2.5 h of GPU time)", required: false, default: ""}
       gpu: {description: "run the GPU stages (Dynamo + bench)", type: boolean, default: true}
       teardown: {description: "destroy the cluster at the end (separate job, bnk-eks-destroy approval)", type: boolean, default: false}
       confirm: {description: "teardown only: type the cluster name", required: false, default: ""}
@@ -43,7 +44,7 @@ jobs:
     if: ${{ !cancelled() && needs.image.result != 'failure' }}
     runs-on: ubuntu-24.04
     environment: bnk-eks
-    timeout-minutes: 240
+    timeout-minutes: 345 # GitHub-hosted jobs stop at 360; the production benchmark needs most of it
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
@@ -53,15 +54,16 @@ jobs:
       - uses: azure/setup-kubectl@v4
         with: {version: v1.35.0}
       - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 14400}
+        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 21600}
       - name: validate inputs
         id: validate
-        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench }}", SWEEP: "${{ inputs.sweep }}"}
+        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench }}", SWEEP: "${{ inputs.sweep }}", PROD: "${{ inputs.production }}"}
         run: |
           [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
           for w in $BENCH; do [[ "$w" =~ ^(smoke|prefix|sweep)$ ]] || { echo "::error::unknown workload '$w'"; exit 1; }; done
           for t in $SWEEP; do [[ "$t" =~ ^(direct|bnk-rr|bnk-epp|dynamo-frontend)$ ]] || { echo "::error::unknown target '$t'"; exit 1; }; done
           [[ "$BENCH$SWEEP" != *$'\n'* ]] || { echo "::error::newline in a list"; exit 1; }
+          [[ -z "$PROD" || "$PROD" =~ ^[1-9][0-9]?$ ]] || { echo "::error::production: a number of reps, 1 to 99"; exit 1; }
       - name: secrets
         env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}
         run: |
@@ -72,6 +74,7 @@ jobs:
           F: "${{ inputs.cluster }}"
           BENCH: "${{ inputs.bench }}"
           SWEEP: "${{ inputs.sweep }}"
+          PROD: "${{ inputs.production }}"
           GPU: "${{ inputs.gpu }}"
           INSTALLER: "${{ vars.BNK_INSTALLER == 'pipeline' && 'pipeline' || 'argocd' }}"
           BUCKET: "${{ vars.TF_STATE_BUCKET }}"
@@ -86,6 +89,7 @@ jobs:
           REV: "${{ github.sha }}"
         run: |
           args=(--cluster "$F" --state-bucket "$BUCKET" --installer "$INSTALLER" --bench "$BENCH" --sweep "$SWEEP")
+          [ -z "$PROD" ] || args+=(--production "$PROD")
           [ "$GPU" = true ] || args+=(--no-gpu)
           ci/e2e.sh "${args[@]}"
       - name: GPU backstop

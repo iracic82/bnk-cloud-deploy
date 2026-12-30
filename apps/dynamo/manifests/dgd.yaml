@@ -5,6 +5,13 @@ kind: DynamoGraphDeployment
 metadata: {name: vllm-agg, namespace: ${NS}}
 spec:
   backendFramework: vllm
+  # Traces (and exported logs) to the cluster's OTLP collector when .observability is on; v1beta1 at
+  # 1.8.0 names this field "env" (the current docs say "envs").
+  env:
+  - {name: OTEL_EXPORT_ENABLED, value: "${OTEL_ENABLED}"}
+  - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "${OTEL_GRPC_ENDPOINT}"}
+  - {name: OTEL_EXPORTER_OTLP_PROTOCOL, value: grpc}
+  - {name: OTEL_SERVICE_NAME, value: "dynamo-${CLUSTER}"}
   components:
   - name: Frontend
     type: frontend
@@ -40,8 +47,8 @@ spec:
           startupProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 180}
           readinessProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3}
           livenessProbe: {grpc: {port: 30001, service: ""}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6}
-          resources: {limits: {nvidia.com/gpu: "1"}, requests: {ephemeral-storage: 20Gi}}
+          resources: {limits: {nvidia.com/gpu: "1"}, requests: {ephemeral-storage: 60Gi}}
           command: [vllm, serve, "${MODEL}"]
-          args: [--host, 0.0.0.0, --grpc-port, "30001", --gpu-memory-utilization, "0.85", --max-model-len, "4096",
+          args: [--host, 0.0.0.0, --grpc-port, "30001", --gpu-memory-utilization, "${GPU_MEM_UTIL}", --max-model-len, "${MAX_MODEL_LEN}",
                  --block-size, "${BLOCK_SIZE}",
                  --kv-events-config, '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","replay_endpoint":"tcp://*:${REPLAY_PORT}","enable_kv_cache_events":true}']
