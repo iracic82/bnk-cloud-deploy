@@ -114,6 +114,8 @@ pipeline itself did not change behaviour between run 8 and run 12.
 
 - Creating a Gateway sometimes assigns, unassigns and re-assigns its VIP on TMM's ENI within ~3 s; the
   controller then logs "already owned" and the address reaches the ENI 60 to 80 s later.
+  In production run 52752014461 it took longer than 180 s (requests through the VIP passed right after);
+  `tests/smoke.sh` now waits up to 420 s, reports the time and checks the VIP again after the traffic.
 - Deleting the Dynamo frontend Gateway left 10.60.10.111 on TMM's ENI: no unassign was logged for it,
   while .110 and .112 were released.
 - The lifecycle operator rewrites cm `f5-dssm` to the strict `--tls` probes on every reconcile; on
