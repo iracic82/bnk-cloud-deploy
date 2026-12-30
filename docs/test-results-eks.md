@@ -88,6 +88,28 @@ retransmits point at drops. Not traced.
 | `deploy.yml` set `F` to the literal string `$F` (since `08fe191`): every deploy step would read a file named `$F` | `F` from the matrix again |
 | `tf_apply` ran under `if` (errexit off): a failing `tf-guard.sh` did not stop the apply (reproduced with stubs) | every command returns explicitly; stale plan removed first |
 
+## Reruns 9 to 12 (2026-12-29): blocked by the licence
+
+None of these runs reached the GPU stage, so no GPU node came up.
+
+| Run | Commit | Where it stopped | Cause |
+|---|---|---|---|
+| 9 | `bf91133` | Argo CD wait in bnk-install | one 401 from EKS: the authenticator logged `sts getCallerIdentity failed: context deadline exceeded`, and the loop treated one failed read as a verdict |
+| 10 | `bd493e3` | phase 55, GatewayClass not Accepted | not visible: teardown deleted the EKS log groups before anyone read them |
+| 11 | `8a722af` | phase 55 again | the new diagnostics printed "API not reachable" from inside the pod |
+| 12 | `3e9106a` | phase 55 again (kept up to inspect) | License CR `RegistrationFailed: Device registration failed ... "CAT is invalid"`; the controller logs `License is not enabled.. skip Resource controllers`, so it never accepts the GatewayClass |
+
+The licence (the s3-lab JWT, which passed in run 8) is refused by F5. A new trial clears it; the
+pipeline itself did not change behaviour between run 8 and run 12.
+
+| Problem | Fix |
+|---|---|
+| one transient 401 failed the Argo CD wait | five failed reads in a row (2.5 min) fail it, one does not (`bd493e3`, test replays two failures and a dead API) |
+| a failed install left no evidence once teardown ran | `diagnose` on any non-zero exit prints GatewayClass, Infra, CNEInstance and License status, f5-cne-system pods, warning events and filtered controller logs (`8a722af`) |
+| diagnostics could leak the licence or the FAR pull secret, or read another cluster | gated on `assert_cluster`; output goes through `redact`, which removes the literal licence and every form of the FAR key, then any long base64 run, JWTs, auth headers and secret-named keys to end of line (`b3a4a32` to `5a23804`, fixture test red on the old code) |
+| in the pod, `kubectl --request-timeout` skips the in-cluster config and dials localhost:8080 | `timeout 20 kubectl` (`0672f3c`, proven in a pod with the installer's image and service account) |
+| a refused licence surfaced only later, in phase 55, as a GatewayClass error | phase 50 waits up to 5 min for `Active` and fails at once on a failed, invalid, expired or revoked state, with F5's message and the fix (`0672f3c`, checked on the live lab) |
+
 ## Open with F5 (BNK 2.4.3, cne-controller v14.91.12)
 
 - Creating a Gateway sometimes assigns, unassigns and re-assigns its VIP on TMM's ENI within ~3 s; the
