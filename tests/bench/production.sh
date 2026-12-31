@@ -82,12 +82,35 @@ runner_evidence() {
   kubectl describe nodes -l bnk-cloud-deploy/role=system 2>&1 | grep -E '^Name:|^  (cpu|memory) ' || true
 }
 runner_ok() { kubectl -n "$NS" exec "$POD" -- test -f /tmp/ready 2>/dev/null; }
+# Free CPU (allocatable minus requests, millicores) on the system nodes, one "node free" line each.
+# Production run 52949695873: both system nodes at 96-98 % requested, and the runner Pending on
+# "Insufficient cpu". Checking first turns a 300 s wait into a clear answer.
+RUNNER_CPU_M=2000
+system_cpu_free() {
+  local nodes pods
+  nodes="$(kubectl get nodes -l bnk-cloud-deploy/role=system -o json)" || return 1
+  pods="$(kubectl get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed -o json)" || return 1
+  jq -r --argjson pods "$pods" '
+    def m: if . == null then 0 elif endswith("m") then (.[:-1] | tonumber) else (tonumber * 1000) end;
+    .items[] | .metadata.name as $n | (.status.allocatable.cpu | m) as $a
+    | ([$pods.items[] | select(.spec.nodeName == $n) | .spec.containers[].resources.requests.cpu | m] | add // 0) as $r
+    | "\($n) \($a - $r)"' <<<"$nodes"
+}
+runner_fits() {
+  local free; free="$(system_cpu_free)" || return 0   # cannot tell: let the scheduler decide
+  if awk -v need="$RUNNER_CPU_M" '$2 >= need {ok=1} END {exit !ok}' <<<"$free"; then return 0; fi
+  echo "AIPerf runner needs ${RUNNER_CPU_M}m CPU on a system node; free CPU per system node:" >&2
+  sed 's/^/  /; s/$/m/' <<<"$free" >&2
+  echo "Raise aws.system_nodes.count (or instance_type) in the cluster file and apply." >&2
+  return 1
+}
 runner_up() {
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   if [[ "$(kubectl -n "$NS" get pod "$POD" -o jsonpath='{.metadata.annotations.aiperf-version}' 2>/dev/null)" == "$AIPERF_VERSION" ]] && runner_ok; then
     echo "AIPerf $AIPERF_VERSION runner $POD already up (preflight)"; return 0
   fi
   kubectl -n "$NS" delete pod "$POD" --ignore-not-found --wait=true >/dev/null
+  runner_fits || return 1
   kubectl -n "$NS" apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
@@ -98,7 +121,7 @@ spec:
   containers:
   - name: aiperf
     image: $IMAGE
-    resources: {requests: {cpu: "2", memory: 4Gi}, limits: {memory: 12Gi}}
+    resources: {requests: {cpu: "${RUNNER_CPU_M}m", memory: 4Gi}, limits: {memory: 12Gi}}
     command: [bash, -c, 'pip install -q "aiperf[otel]==$AIPERF_VERSION" && touch /tmp/ready && sleep infinity']
 YAML
   if ! kubectl -n "$NS" wait --for=condition=Ready "pod/$POD" --timeout=300s >/dev/null; then
