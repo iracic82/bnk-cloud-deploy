@@ -53,6 +53,31 @@ wait_cond() { # wait_cond <type> <timeout-s> <kubectl get args...>
   for ((i=0; i<to; i+=10)); do cond "$@" | grep -qx "$t=True" && return 0; sleep 10; done; return 1
 }
 
+# bnk_ready <cluster>: the one definition of "BNK is ready", for the installer and every stage after it.
+# Licence Active; CNEInstance Ready/Running, or TMM and controller available; dSSM available when it is
+# reported (a dSSM restart left Available=False with TMM fine, e2e run 3); Infra Programmed.
+# BNK_READY_SEEN holds what was read, for the caller's message.
+bnk_ready() {
+  local n="$1-bnk" lic st c inf
+  lic="$(kubectl -n f5-cne-core get license bnk-license -o jsonpath='{.status.state}' 2>/dev/null || true)"
+  st="$(kubectl -n f5-cne-system get cneinstance "$n" -o jsonpath='{.status.state}' 2>/dev/null || true)"
+  c="$(cond -n f5-cne-system cneinstance "$n" || true)"
+  inf="$(cond -n f5-cne-system infra infra || true)"
+  # shellcheck disable=SC2034  # read by the caller
+  BNK_READY_SEEN="licence=${lic:-?} state=${st:-?} cneinstance: $(tr '\n' ' ' <<<"$c")infra: $(tr '\n' ' ' <<<"$inf")"
+  [[ "$lic" == Active ]] || return 1
+  [[ "$st" =~ ^(Ready|Running)$ ]] || { grep -qx F5TmmAvailable=True <<<"$c" && grep -qx CNEControllerAvailable=True <<<"$c"; } || return 1
+  ! grep -q '^DSSMAvailable=' <<<"$c" || grep -qx DSSMAvailable=True <<<"$c" || return 1
+  grep -qx Programmed=True <<<"$inf"
+}
+# wait_bnk_ready <cluster> <timeout-s>: a later stage can land on a brief dip (a pod restarting
+# while nodes join), so wait for it rather than read it once.
+wait_bnk_ready() {
+  local i
+  for ((i=0; i<$2; i+=15)); do bnk_ready "$1" && return 0; sleep 15; done
+  bnk_ready "$1"
+}
+
 fact() { jq -r "$1" <<<"$FACTS"; }
 rel()  { yq -r "$1" "$RELEASE_FILE"; }
 cl()   { yq -r "$1" "$CLUSTER_FILE"; }

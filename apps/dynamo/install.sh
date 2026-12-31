@@ -51,8 +51,11 @@ if [[ "$GPU_NODES" -eq 0 ]]; then
   if plan; then info "  (no GPU nodes yet: planning anyway, to check everything before paying for GPUs)"
   else die "no GPU nodes in $CLUSTER (label bnk-cloud-deploy/role=gpu): set gpu_nodes.enabled, or use the ci/e2e.sh GPU window"; fi
 fi
-[[ "$(kubectl get cneinstance -A -o jsonpath='{.items[0].status.conditions[?(@.type=="Available")].status}' 2>/dev/null)" == True ]] \
-  || plan || die "BNK is not ready: run installer/install.sh first"
+# Same test the installer passed (bnk_ready). Wait for it: e2e run 21 read the old one-shot
+# CNEInstance Available check 3 s after the GPU nodes joined and stopped there.
+if plan; then bnk_ready "$CLUSTER" || info "  (BNK not ready now: $BNK_READY_SEEN)"
+else wait_bnk_ready "$CLUSTER" 600 || die "BNK not ready after 10 min (run installer/install.sh first?): $BNK_READY_SEEN"
+  ok "BNK ready: $BNK_READY_SEEN"; fi
 
 # 1. GPUs as a schedulable resource (AL2023 NVIDIA AMI ships driver + toolkit, not the device plugin)
 DP="$(yq -r .nvidia_device_plugin "$ROOT/releases/tools.yaml")"

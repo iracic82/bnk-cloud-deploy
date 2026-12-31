@@ -141,4 +141,30 @@ wf=(); for x in "$ROOT"/.github/workflows/*.yml "$ROOT"/action.yml; do [[ -f "$x
 if grep -nE 'terraform_version:|setup-helm|setup-kubectl' "${wf[@]}"; then
   bad "a workflow pins its own tool version (use the root action.yml: command setup-tools)"; else ok "no workflow pins its own tool versions"; fi
 
+echo "BNK readiness (one definition for the installer and the Dynamo stage)"
+K="$W/kready"; mkdir -p "$K"
+# fake kubectl: answers from env; DIP=n makes the first n licence reads report Pending
+cat > "$K/kubectl" <<'EOF'
+#!/usr/bin/env bash
+a="$*"
+case "$a" in
+  *" license "*)
+    n=$(( $(cat "$CNT" 2>/dev/null || echo 0) + 1 )); echo $n > "$CNT"
+    if (( n <= ${DIP:-0} )); then echo -n Pending; else echo -n "${LIC-Active}"; fi;;
+  *"cneinstance"*"status.state"*) echo -n "${ST-Running}";;
+  *cneinstance*) printf '%b' "${CNE-F5TmmAvailable=True\nCNEControllerAvailable=True\nDSSMAvailable=True\n}";;
+  *infra*) printf '%b' "${INF-Programmed=True\n}";;
+esac
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$K/sleep"; chmod +x "$K/kubectl" "$K/sleep"
+rdy() { (export PATH="$K:$PATH" CNT="$W/kcnt"; rm -f "$CNT"; source "$ROOT/installer/lib/common.sh"; "$1" lab "${@:2}" >/dev/null 2>&1; echo $?); }
+expect "ready when licence, state, dSSM and Infra are fine" 0 "$(rdy bnk_ready)"
+expect "not ready with dSSM down" 1 "$(CNE='F5TmmAvailable=True\nCNEControllerAvailable=True\nDSSMAvailable=False\n' rdy bnk_ready)"
+expect "ready from TMM + controller when no state is reported" 0 "$(ST='' rdy bnk_ready)"
+expect "not ready while the licence is not Active" 1 "$(LIC=Pending rdy bnk_ready)"
+expect "not ready while Infra is not Programmed" 1 "$(INF='Programmed=False\n' rdy bnk_ready)"
+expect "not ready from a degraded state without TMM + controller" 1 "$(ST=Degraded CNE='DSSMAvailable=True\n' rdy bnk_ready)"
+expect "wait_bnk_ready rides out a dip (run 21)" 0 "$(DIP=3 rdy wait_bnk_ready 600)"
+expect "wait_bnk_ready gives up on a lasting failure" 1 "$(LIC=Pending rdy wait_bnk_ready 60)"
+
 exit $fail
