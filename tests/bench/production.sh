@@ -4,6 +4,10 @@
 #
 #   tests/bench/production.sh --cluster clusters/bnk-eks-lab.yaml [--reps 5] [--targets "bnk-epp bnk-rr"]
 #       [--workloads "mixed prefix"] [--rates "0.5 1 2"] [--duration 120] [--no-capacity] [--plan]
+#   tests/bench/production.sh --cluster clusters/bnk-eks-lab.yaml --preflight
+#       start the AIPerf runner pod and leave it up, before the GPUs come on: a runner that cannot
+#       be scheduled fails here, cheaply, with the scheduler's evidence, and it holds its requests
+#       while Dynamo is placed. The benchmark run reuses it.
 #
 # Method
 #   matrix    every (workload, path) cell runs --reps times. Reps are interleaved and the path order
@@ -22,11 +26,11 @@
 # cell failed (all cells still run).
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$HERE/../.."
-REPS=""; TARGETS=""; WORKLOADS=""; RATES=""; DURATION=""; CAPACITY=1; PLAN=0; NS=bnk-bench
+REPS=""; TARGETS=""; WORKLOADS=""; RATES=""; DURATION=""; CAPACITY=1; PLAN=0; PREFLIGHT=0; NS=bnk-bench
 while [[ $# -gt 0 ]]; do case "$1" in
   --cluster) F=$2; shift 2;; --reps) REPS=$2; shift 2;; --targets) TARGETS=$2; shift 2;;
   --workloads) WORKLOADS=$2; shift 2;; --rates) RATES=$2; shift 2;; --duration) DURATION=$2; shift 2;;
-  --no-capacity) CAPACITY=0; shift;; --plan) PLAN=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
+  --no-capacity) CAPACITY=0; shift;; --plan) PLAN=1; shift;; --preflight) PREFLIGHT=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
 [[ -f "${F:-}" ]] || { echo "need --cluster <file>"; exit 2; }
 SC="$HERE/scenarios.yaml"; p() { yq -r ".production.$1" "$SC"; }
 REPS="${REPS:-$(p reps)}"; TARGETS="${TARGETS:-$(p 'targets | join(" ")')}"; WORKLOADS="${WORKLOADS:-$(p 'workloads | keys | join(" ")')}"
@@ -68,31 +72,51 @@ echo "production benchmark $RUN: $N cells (reps $REPS; workloads $WORKLOADS; pat
 echo "SLO: $GOODPUT ms, capacity at >= $ATTAIN good"
 if [[ "$PLAN" == 1 ]]; then column -t "$OUT/plan.tsv"; rm -rf "$OUT"; exit 0; fi
 
-# shellcheck source=lib.sh
-source "$HERE/lib.sh"
-declare -A URL; bench_urls "$F"
-OTEL=(); if kubectl -n monitoring get svc otel-collector >/dev/null 2>&1; then OTEL=(--otel-url http://otel-collector.monitoring.svc:4318); fi
-echo "client metrics over OTLP: ${OTEL[1]:-off (no collector in namespace monitoring)}"
-
-kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# The runner asks for what the matrix runner (run.sh) has run every cell with. It is pinned to the
+# system nodes, which BNK and observability share: run 52789644703 spent its whole 300 s wait on
+# a 4-CPU runner that never became Ready, and printed nothing about why.
 POD=aiperf-runner
-kubectl -n "$NS" delete pod "$POD" --ignore-not-found --wait=true >/dev/null
-kubectl -n "$NS" apply -f - >/dev/null <<YAML
+runner_evidence() {
+  kubectl -n "$NS" get pod "$POD" -o wide 2>&1 || true
+  kubectl -n "$NS" describe pod "$POD" 2>&1 | sed -n '/^Conditions:/,$p' || true
+  kubectl describe nodes -l bnk-cloud-deploy/role=system 2>&1 | grep -E '^Name:|^  (cpu|memory) ' || true
+}
+runner_ok() { kubectl -n "$NS" exec "$POD" -- test -f /tmp/ready 2>/dev/null; }
+runner_up() {
+  kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  if [[ "$(kubectl -n "$NS" get pod "$POD" -o jsonpath='{.metadata.annotations.aiperf-version}' 2>/dev/null)" == "$AIPERF_VERSION" ]] && runner_ok; then
+    echo "AIPerf $AIPERF_VERSION runner $POD already up (preflight)"; return 0
+  fi
+  kubectl -n "$NS" delete pod "$POD" --ignore-not-found --wait=true >/dev/null
+  kubectl -n "$NS" apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
-metadata: {name: $POD, labels: {app: aiperf}}
+metadata: {name: $POD, labels: {app: aiperf}, annotations: {aiperf-version: "$AIPERF_VERSION"}}
 spec:
   restartPolicy: Never
   nodeSelector: {bnk-cloud-deploy/role: system}
   containers:
   - name: aiperf
     image: $IMAGE
-    resources: {requests: {cpu: "4", memory: 8Gi}, limits: {memory: 12Gi}}
+    resources: {requests: {cpu: "2", memory: 4Gi}, limits: {memory: 12Gi}}
     command: [bash, -c, 'pip install -q "aiperf[otel]==$AIPERF_VERSION" && touch /tmp/ready && sleep infinity']
 YAML
-kubectl -n "$NS" wait --for=condition=Ready "pod/$POD" --timeout=300s >/dev/null
-for _ in $(seq 60); do kubectl -n "$NS" exec "$POD" -- test -f /tmp/ready 2>/dev/null && break; sleep 5; done
-kubectl -n "$NS" exec "$POD" -- test -f /tmp/ready || { echo "aiperf $AIPERF_VERSION did not install in $POD"; exit 1; }
+  if ! kubectl -n "$NS" wait --for=condition=Ready "pod/$POD" --timeout=300s >/dev/null; then
+    echo "AIPerf runner $POD not Ready after 300 s:"; runner_evidence; return 1
+  fi
+  for _ in $(seq 60); do runner_ok && break; sleep 5; done
+  runner_ok || { echo "aiperf $AIPERF_VERSION did not install in $POD:"; kubectl -n "$NS" logs "$POD" --tail=20 2>&1 || true; runner_evidence; return 1; }
+  echo "AIPerf $AIPERF_VERSION runner $POD up"
+}
+if [[ "$PREFLIGHT" == 1 ]]; then rm -rf "$OUT"; runner_up; exit $?; fi
+
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
+declare -A URL; bench_urls "$F"
+OTEL=(); if kubectl -n monitoring get svc otel-collector >/dev/null 2>&1; then OTEL=(--otel-url http://otel-collector.monitoring.svc:4318); fi
+echo "client metrics over OTLP: ${OTEL[1]:-off (no collector in namespace monitoring)}"
+
+runner_up || exit 1
 cleanup() { kubectl -n "$NS" delete pod "$POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 

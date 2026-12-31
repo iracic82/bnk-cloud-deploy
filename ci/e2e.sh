@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end proof for one cluster file, the same path on a laptop and in CI (.github/workflows/e2e.yml):
 #   infra (plan -> tf-guard -> apply) -> BNK (installer plan, install | Argo CD) -> smoke
-#   -> observability (when the cluster file turns it on) -> GPU on -> Dynamo stage -> bench
+#   -> observability (when the cluster file turns it on) [-> bench runner, with --production] -> GPU on -> Dynamo stage -> bench
 #   -> GPU off (always, even on failure) [-> teardown]
 #
 #   ci/e2e.sh --cluster clusters/bnk-eks-lab.yaml (--state-bucket <b> | --local-state) [options]
@@ -71,6 +71,7 @@ gpu_off() {   # runs from the EXIT trap too: never leave GPUs billing because a 
   [[ "$GPU_ON" == 1 ]] || return 0
   phase gpu-off
   apps/dynamo/install.sh --cluster "$F" --uninstall || true   # frees the nodes before the group goes
+  kubectl -n bnk-bench delete pod aiperf-runner --ignore-not-found --wait=false >/dev/null 2>&1 || true   # a preflight runner a failed stage left
   if tf_apply ""; then GPU_ON=0; [[ -z "${GPU_MARK:-}" ]] || rm -f "$GPU_MARK"; echo "E2E gpu-off ok"; else echo "E2E gpu-off FAIL: GPU nodes may still run"; return 1; fi
 }
 teardown() {
@@ -96,12 +97,16 @@ step bnk-smoke    tests/smoke.sh --cluster "$F"
 observability() { apps/observability/install.sh --cluster "$F" --plan || return 1; apps/observability/install.sh --cluster "$F" || return 1; }
 step observability observability
 [[ "$GPU" == 1 ]] || exit 0
+if [[ -n "$PROD" ]]; then
+  [[ "$PROD" =~ ^[1-9][0-9]?$ ]] || { echo "--production: reps, 1 to 99"; exit 2; }
+  # before the GPUs: a benchmark runner the system nodes cannot place fails here, not after Dynamo
+  step bench-runner tests/bench/production.sh --cluster "$F" --preflight
+fi
 step gpu-on       gpu_on
 step dynamo       apps/dynamo/install.sh --cluster "$F"
 if [[ -n "$BENCH$SWEEP" ]]; then
   step bench tests/bench/matrix.sh --cluster "$F" --workloads "$BENCH" --sweep "$SWEEP"
 fi
 if [[ -n "$PROD" ]]; then
-  [[ "$PROD" =~ ^[1-9][0-9]?$ ]] || { echo "--production: reps, 1 to 99"; exit 2; }
   step production tests/bench/production.sh --cluster "$F" --reps "$PROD"
 fi

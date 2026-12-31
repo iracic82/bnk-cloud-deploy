@@ -110,9 +110,9 @@ pipeline itself did not change behaviour between run 8 and run 12.
 | in the pod, `kubectl --request-timeout` skips the in-cluster config and dials localhost:8080 | `timeout 20 kubectl` (`0672f3c`, proven in a pod with the installer's image and service account) |
 | a refused licence surfaced only later, in phase 55, as a GatewayClass error | phase 50 waits up to 5 min for `Active` and fails at once on a failed, invalid, expired or revoked state, with F5's message and the fix (`0672f3c`, checked on the live lab) |
 
-## Production runs 13 to 15 (2026-12-30)
+## Production runs 13 to 16 (2026-12-30)
 
-All three were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
+All four were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
 left the account empty.
 
 | Run | Commit | Where it stopped | Cause | Fix |
@@ -120,12 +120,17 @@ left the account empty.
 | 13 (52733612355) | `d20f9fb` | observability: the collector accepted no scraped metrics in 3 min | the check read the scraper's metrics through the API server's service proxy; the EKS node security group lets the control plane reach nodes only on fixed ports, not 8888 | port-forward, and the chart binds the metrics to 0.0.0.0 (`a71ae1d`) |
 | 14 (52752014461) | `a71ae1d` | smoke: VIP not on TMM's ENI within 180 s (20/20 requests through it passed) | the controller's VIP flap, below | 420 s wait plus a recheck after the traffic (`3212fdb`) |
 | 15 (52759276813) | `3212fdb` | bench: bnk-rr sweep at concurrency 16, 2 of 200 requests `ServerDisconnectedError` about 2 ms after they started | vLLM closes idle keep-alive connections after 5 s (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`, the Rust frontend's default too), while pooling clients keep them longer; reusing one vLLM just closed fails the request and vLLM logs nothing. The cluster was gone before the hop that reused it (aiperf or TMM's pool) could be named | keep-alive 620 s on the workers; `bench=none` / `sweep=none` now skip the matrix (GitHub turned the empty inputs into the defaults, so the matrix ran and its failure stopped the run before the production benchmark) |
+| 16 (52789644703) | `6acfd8c` | production: the AIPerf runner pod not Ready within 300 s, before the first cell | not confirmed: the stage printed no pod status and the cluster was gone. Ready comes before the pip install, so the container never started (the install itself takes 33 s in `python:3.12-slim`); the runner asked for 4 CPU on the two 8-vCPU system nodes that BNK and observability share, where the matrix runner had run every cell with 2 | runner at 2 CPU / 4 Gi; `--preflight` starts it before the GPUs come on and keeps it, so a placement problem fails at no GPU cost; on failure it prints the pod's conditions and events and the system nodes' allocations |
 
 Run 15 proved everything up to the benchmark matrix on the live cluster: smoke 9/9 (the VIP reached the ENI
 after 7 s), the collector took 6,828 scraped points, Prometheus held 8,155 BNK/TMM series over OTLP, both
 Grafana datasources were healthy and the fence dropped an unlabelled pod on all five ports. Dynamo 1.8.0
 came up with 2 workers. Every smoke and prefix cell on all four paths, and the whole bnk-epp sweep, had
 0 errors and reconciled with the workers' own counters (output tokens within 0.01 %).
+
+Run 16 passed every stage again up to the production benchmark (smoke, 6,652 scraped points, 8,058
+BNK/TMM series, the fence, Dynamo with 2 workers and completions through both VIPs), then stopped at its
+runner. The GPU window (gpu-on start to gpu-off end) was 16:42 to 17:22 UTC.
 
 ## Open with F5 (BNK 2.4.3, cne-controller v14.91.12)
 
