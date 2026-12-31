@@ -20,6 +20,8 @@ case "$a" in
   *"apply -f -"*) cat >/dev/null;;
   *"get svc otel-collector"*) exit 0;;
   *"get pod aiperf-runner -o jsonpath"*) echo -n "$AIPERF_V";;
+  *"get pods -l nvidia.com/dynamo-component-type=worker"*"-o json"*) echo '{"items":[{"metadata":{"name":"w-a"},"spec":{"nodeName":"n1"}},{"metadata":{"name":"w-b"},"spec":{"nodeName":"n2"}}]}';;
+  *"get nodes -o json"*) echo '{"items":[{"metadata":{"name":"n1","labels":{"node.kubernetes.io/instance-type":"g6.2xlarge"}}},{"metadata":{"name":"n2","labels":{"node.kubernetes.io/instance-type":"g5.2xlarge"}}}]}';;
   *"get pods -l nvidia.com/dynamo-component-type=worker"*) printf 'http://10.244.0.61:8000/metrics\n';;
   *"exec aiperf-runner -- cat /out/"*) echo 0;;
   *"exec aiperf-runner"*) ;;
@@ -48,6 +50,8 @@ grep -q -- '--otel-url http://otel-collector.monitoring.svc:4318' "$LOG" && ok "
 grep -q -- '--request-rate' "$LOG" && ok "capacity cells carry their offered rate" || bad "no capacity cell ran"
 grep -q -- '--server-metrics' "$LOG" && ok "cells scrape the worker pods" || bad "no --server-metrics"
 ! grep -q '✗ failed' <<<"$out" && ok "no command failed along the way" || { bad "a command failed:"; grep '✗ failed' <<<"$out"; }
+jq -e '.mixed_hardware and (.workers | length) == 2' "$R/summary.json" >/dev/null && grep -q 'Mixed hardware' "$R/summary.md" \
+  && ok "worker hardware recorded, mixed GPU types flagged" || bad "no worker placement or no mixed-hardware note"
 grep -q 'delete pod aiperf-runner' "$LOG" && ok "runner removed at the end" || bad "runner left behind"
 [[ -n "${KEEP:-}" ]] && echo "  kept $R" || { [[ -n "$run" ]] && rm -rf "$R"; }
 exit $fail

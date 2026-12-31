@@ -34,7 +34,7 @@ ones the code applies when a field is left out; "required" means there is none.
 | `tmm.client_cidrs` | `[<vpc_cidr>]` | who may reach Gateway VIPs |
 | `gpu_nodes.enabled` | `false` | GPU node group on or off. `e2e` can force it on for one run without changing git |
 | `gpu_nodes.count` | required with GPUs | GPU nodes, one model worker each. Routing and prefix affinity need at least 2 |
-| `gpu_nodes.instance_types` | required with GPUs | a list, tried in order (`g6.2xlarge`, `g5.2xlarge`) |
+| `gpu_nodes.instance_types` | required with GPUs | a list, tried in order (`g6.2xlarge`, `g5.2xlarge`). With more than one type the workers can land on different GPUs (run 23: one L4, one A10G); the benchmark summary then flags mixed hardware. List one type for a like-for-like comparison, at the cost of capacity |
 | `gpu_nodes.azs` | `azs` | where GPU nodes may start; useful when one AZ has no capacity |
 | `api_allowed_cidrs` | `[]` | CIDRs that may reach the EKS API. Empty keeps the endpoint private |
 | `api_public_open_ack` | `false` | must be `true` if `api_allowed_cidrs` contains `0.0.0.0/0`; Terraform refuses otherwise |

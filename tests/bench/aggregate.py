@@ -145,11 +145,21 @@ def main():
                                for r, g in sorted(pts)]}
 
     bad = [c for c in cells if c["problems"]]
+    pf = root / "placement.json"
+    placement = json.loads(pf.read_text()) if pf.exists() else []
+    hw = sorted({w.get("gpu") or w.get("instance_type", "unknown") for w in placement})
     summary = {"cells": len(cells), "failed_cells": [{"id": c["id"], "problems": c["problems"]} for c in bad],
-               "matrix": out_m, "comparisons": comparisons, "capacity": out_c}
+               "matrix": out_m, "comparisons": comparisons, "capacity": out_c,
+               "workers": placement, "mixed_hardware": len(hw) > 1}
     (root / "summary.json").write_text(json.dumps(summary, indent=2))
 
     md = ["## Production benchmark", "", f"{len(cells)} cells; mean [95% CI] over the reps.", ""]
+    if placement:
+        md += ["Workers: " + "; ".join(f"{w['pod']} on {w.get('gpu') or w['instance_type']}" for w in placement), ""]
+    if len(hw) > 1:
+        md += [f"> **Mixed hardware** ({', '.join(hw)}): a path that sends more requests to one worker also "
+               "gets that worker's GPU, so path differences include the hardware difference. "
+               "Pin one instance type in aws.gpu_nodes.instance_types for a like-for-like run.", ""]
     md += ["| workload | path | n | req/s | output tok/s | TTFT p99 ms | ITL p99 ms | good (SLO) | prefix hits |",
            "|---|---|---|---|---|---|---|---|---|"]
     for w, ts in out_m.items():

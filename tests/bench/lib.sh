@@ -18,3 +18,16 @@ worker_metric_urls() {
   kubectl -n dynamo get pods -l nvidia.com/dynamo-component-type=worker --field-selector=status.phase=Running \
     -o jsonpath='{range .items[*]}http://{.status.podIP}:8000/metrics{"\n"}{end}'
 }
+# Which hardware each Running worker is on, as a JSON array of {pod, node, instance_type, gpu}.
+# The GPU node group may allow several instance types (capacity), and paths that route to
+# different workers then compare hardware as well as routing: the summary says so.
+worker_placement() {
+  local pods nodes
+  pods="$(kubectl -n dynamo get pods -l nvidia.com/dynamo-component-type=worker --field-selector=status.phase=Running -o json)" || return 1
+  nodes="$(kubectl get nodes -o json)" || return 1
+  jq -n --argjson p "$pods" --argjson n "$nodes" '
+    ($n.items | map({key: .metadata.name, value: .metadata.labels}) | from_entries) as $l
+    | [$p.items[] | .spec.nodeName as $node | {pod: .metadata.name, node: $node,
+        instance_type: ($l[$node]["node.kubernetes.io/instance-type"] // "unknown"),
+        gpu: ($l[$node]["nvidia.com/gpu.product"] // null)}]'
+}

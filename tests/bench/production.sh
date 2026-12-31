@@ -146,6 +146,8 @@ OTEL=(); if kubectl -n monitoring get svc otel-collector >/dev/null 2>&1; then O
 echo "client metrics over OTLP: ${OTEL[1]:-off (no collector in namespace monitoring)}"
 
 runner_up || exit 1
+worker_placement > "$OUT/placement.json" 2>/dev/null || echo "[]" > "$OUT/placement.json"
+jq -r '"worker \(.[] | "\(.pod) on \(.node) (\(.instance_type)\(if .gpu then ", \(.gpu)" else "" end))")"' "$OUT/placement.json" || true
 cleanup() { kubectl -n "$NS" delete pod "$POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 

@@ -100,7 +100,7 @@ Everything lands in `tests/bench/results/<timestamp>-<name>/` (in CI, the run's 
 | `verdict.json` | the same as data: throughput, TTFT and ITL percentiles, prefix hits, routing share |
 | `profile_export_aiperf.json`, `.csv` | AIPerf's full client-side export |
 | `server_metrics_export.json`, `.csv` | what each worker reported during the run |
-| `summary.md`, `summary.json` | production runs only: every metric per path with its interval, the significance tests, SLO capacity |
+| `summary.md`, `summary.json` | production runs only: every metric per path with its interval, the significance tests, SLO capacity, and which node and GPU each worker ran on (`placement.json`), with a warning when the workers' GPUs differ |
 
 ## Changing what is measured
 
