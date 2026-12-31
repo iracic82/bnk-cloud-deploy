@@ -2,9 +2,10 @@ name: plan
 # Pull request: terraform plan for every cluster the change affects, one comment per cluster, updated
 # in place on every push. Plans run in parallel, each with that cluster's own plan role and region,
 # so clusters may live in different accounts.
-# A pull request's own files never choose where or as whom its code runs: the runner comes only from
-# the BNK_PLAN_RUNNER variable, and the plan role from the cluster file as it is on the base branch
-# (a new cluster gets AWS_PLAN_ROLE_ARN). Keep self-hosted deploy runners out of reach of PR jobs.
+# A PR's cluster files do not choose its runner or role: the runner is the BNK_PLAN_RUNNER variable,
+# the plan role comes from the file as it is on the base branch (a new cluster gets AWS_PLAN_ROLE_ARN).
+# This stops mistakes, not attackers: a PR can edit this workflow too. The security boundary is in
+# AWS and the runner settings (docs/configuration.md, "Trust boundaries").
 on:
   pull_request:
     paths: [clusters/**, platforms/**, releases/**, installer/**, lib/**, bin/**]
@@ -23,7 +24,7 @@ jobs:
         env: {BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.sha }}"}
         run: |
           mapfile -t files < <(bin/bnk affected "$BASE" "$HEAD")
-          echo "clusters=$(bin/bnk targets --from-ref "$BASE" "${files[@]}")" >> "$GITHUB_OUTPUT"   # roles as on the base branch
+          echo "clusters=$(bin/bnk targets --from-ref "$BASE" "${files[@]}")" >> "$GITHUB_OUTPUT"   # roles as on the base branch (not a security control)
   plan:
     needs: targets
     if: needs.targets.outputs.clusters != '[]'

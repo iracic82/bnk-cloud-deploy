@@ -95,9 +95,10 @@ tests/                   render tests, smoke test, Terraform guard, benchmarks
 The full version, with every value explained, is [docs/getting-started.md](docs/getting-started.md).
 
 1. Bootstrap the AWS account once: `terraform -chdir=infra/bootstrap apply -var github_repository=<owner>/<repo>`.
-2. Copy the `github_variables` output into the repository's Actions variables, and add the secrets
-   `FAR_PULL_B64`, `BNK_LICENSE_JWT` and, for Argo CD with a private repository, `ARGOCD_REPO_SSH_KEY`.
-3. Create the environments `bnk-eks` and `bnk-eks-destroy`, each with required reviewers.
+2. Copy the `github_variables` output into the repository's Actions variables.
+3. Create the environments `bnk-eks` and `bnk-eks-destroy` (deployments from `main` only, plus
+   required reviewers where your plan has them). Add `FAR_PULL_B64`, `BNK_LICENSE_JWT` and, for Argo CD
+   with a private repository, `ARGOCD_REPO_SSH_KEY` as secrets of `bnk-eks`, not of the repository.
 4. Copy `clusters/bnk-eks-lab.yaml` to `clusters/bnk-eks-<yours>.yaml`, set `enabled: true`, open a
    pull request, read the plan comment, merge, and approve the deploy.
 

@@ -85,11 +85,28 @@ pipeline:
 
 `bin/bnk targets <files>` prints this as the JSON that the workflows turn into a job matrix.
 
-Pull requests are untrusted input, so a pull request's own edit to `pipeline.ci` never decides where
-or as whom its plan runs. Plans run on `BNK_PLAN_RUNNER`, and use the plan role from the cluster file
-as it is on the base branch (`bnk targets --from-ref <base>`). A cluster that is new in the pull
-request gets `AWS_PLAN_ROLE_ARN`. The change takes effect for deploys once it is merged. Keep
-self-hosted deploy runners in a runner group that pull-request jobs cannot use.
+A pull request's edit to `pipeline.ci` does not decide where or as whom its plan runs. Plans run on
+`BNK_PLAN_RUNNER`, and use the plan role from the cluster file as it is on the base branch
+(`bnk targets --from-ref <base>`). A cluster that is new in the pull request gets `AWS_PLAN_ROLE_ARN`,
+and the change takes effect for deploys once it is merged.
+
+### Trust boundaries
+
+That rule prevents mistakes. It does not stop someone who can push a branch, because a pull request
+runs its own copy of `plan.yml` and `bin/bnk`. What does stop them sits outside the repository:
+
+- **AWS trust policies.** A role accepts a GitHub token only for the subjects in its trust policy.
+  The plan role from `infra/bootstrap` accepts `pull_request` and `main` and can only read. The apply
+  role accepts only jobs in its listed environments, and an environment that allows only `main`
+  never runs pull-request code. Give every role a cluster names the same shape: read-only for
+  anything a pull request can reach.
+- **Runners.** A pull request can name any runner label in its own workflow copy. Keep self-hosted
+  runners that hold credentials or network reach in a runner group limited to the repositories (and,
+  where your GitHub plan allows it, the workflows) that deploy, and don't put self-hosted runners
+  on public repositories.
+- **Secrets.** Repository secrets reach pull requests from branches of the same repository. Keep
+  `FAR_PULL_B64`, `BNK_LICENSE_JWT` and `ARGOCD_REPO_SSH_KEY` as environment secrets of `bnk-eks`
+  (and your own deploy environments) so only approved, `main`-only jobs can read them.
 
 A role only trusts the environments it was built for: the apply role from `infra/bootstrap` trusts
 those listed in its `apply_environments` variable. When a cluster names a new environment, add it

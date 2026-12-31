@@ -59,7 +59,19 @@ it out of git). Keep a copy somewhere safe: you need it to change or remove the 
 
 None of these is sensitive, which is why they are variables and not secrets.
 
-### Secrets (Settings, Secrets and variables, Actions, Secrets)
+### Secrets (Settings, Environments, `bnk-eks`, Environment secrets)
+
+Set these on the `bnk-eks` environment, not on the repository: a repository secret reaches every
+pull request from a branch of this repository, while an environment secret reaches only jobs the
+environment admits (`main` only). Create the environment first (next section), then:
+
+```sh
+gh secret set FAR_PULL_B64    -R <owner>/<repo> --env bnk-eks < cne_pull_64.json
+gh secret set BNK_LICENSE_JWT -R <owner>/<repo> --env bnk-eks < license.jwt
+```
+
+No other job needs them: plan, drift, bench and destroy run without the registry key or the licence.
+If you use your own deploy environments (`pipeline.ci.environment`), set the secrets there too.
 
 | Secret | Value |
 |---|---|
@@ -72,7 +84,7 @@ To make the deploy key:
 ```sh
 ssh-keygen -t ed25519 -N "" -C argocd-bnk-cloud-deploy -f argocd-deploy-key
 gh repo deploy-key add argocd-deploy-key.pub -R <owner>/<repo> --title argocd-read-only   # read-only by default
-gh secret set ARGOCD_REPO_SSH_KEY -R <owner>/<repo> < argocd-deploy-key
+gh secret set ARGOCD_REPO_SSH_KEY -R <owner>/<repo> --env bnk-eks < argocd-deploy-key
 rm argocd-deploy-key argocd-deploy-key.pub
 ```
 
