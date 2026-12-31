@@ -110,7 +110,7 @@ pipeline itself did not change behaviour between run 8 and run 12.
 | in the pod, `kubectl --request-timeout` skips the in-cluster config and dials localhost:8080 | `timeout 20 kubectl` (`0672f3c`, proven in a pod with the installer's image and service account) |
 | a refused licence surfaced only later, in phase 55, as a GatewayClass error | phase 50 waits up to 5 min for `Active` and fails at once on a failed, invalid, expired or revoked state, with F5's message and the fix (`0672f3c`, checked on the live lab) |
 
-## Production runs 13 to 22 (2026-12-30 and 31)
+## Production runs 13 to 23 (2026-12-30 and 31)
 
 All eight were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
 left the account empty.
@@ -127,6 +127,7 @@ left the account empty.
 | 20 (52968168703) | `8d2bb96` | smoke: 20/20 requests through the VIP failed again, VIP on the ENI after 2 s | the new evidence showed the client's own output was missing entirely (no warm-up line, no count, only kubectl's attach banner) while the route was Accepted with both endpoints ready. `kubectl run -i --rm` attaches after the container starts, and a client that finishes within a second loses its output. Most likely the same in run 17; not proven, since the requests' results were lost with it | the client runs to completion and its log is read afterwards; checked on a local kind cluster with a client that finished at once (all 20 responses and the count kept) |
 | 21 (52974494263) | `6f8cfe6` | Dynamo, 3 s after the GPU nodes joined: "BNK is not ready" | smoke passed 9/9 (20/20 through the VIP, both echo pods answered, warm-up 0 s) and the benchmark runner came up on the third system node. The Dynamo stage then read one CNEInstance condition (`Available` on the first item) once, with no wait, and printed nothing else, so which part of BNK was down is not known; the same gate passed in runs 15 and 16. The installer had its own, broader definition of ready | one `bnk_ready` in `installer/lib/common.sh` (licence, state or TMM + controller, dSSM, Infra) used by the installer and by the Dynamo stage, which waits up to 10 min for it and prints every condition it read if it gives up; 8 new CLI checks |
 | 22 (52983975293) | `d9c51d8` | production benchmark, 6 s in, before cell 1, with no error message | every stage before it passed, Dynamo included: BNK ready with all 18 CNEInstance conditions True, 2 GPU workers, completions through the picker (.110) and the Dynamo frontend (.111), and the worker fence held. Reproduced locally: the first line of the cell loop built the cell name with `$([[ $kind == capacity ]] && echo ...)`, which returns 1 for a matrix cell, and `set -e` ended the script without a word. No earlier run had reached this loop | the name is built without that construct (a sweep found no other assignment like it); `production.sh` gets an ERR trap that prints the file, line and command; `tests/bench/test_production.sh` runs the whole benchmark in CI with a fake kubectl and real AIPerf 0.15 cells replayed (28 cells, reconcile and aggregate), and failed on the old line exactly as run 22 did |
+| 23 (52996492288) | `060902e` | production benchmark: 6 of 52 cells, all capacity cells at 1.5 to 3 req/s, then the e2e job; the teardown job never started (GitHub: account payments failed / spending limit) | every stage passed through Dynamo, and 46 cells reconciled. The 6 overload cells had requests cancelled at the grace period (8 to 128 per cell); the workers generated tokens for them that the client never counted, so client vs server output tokens differed by 3 to 9% against a 1% limit. Cell 46 at 1 req/s, nothing cancelled, reconciled. Separately, 3 of those cells, all bnk-epp (.110) at 1.5, 2 and 3 req/s, got 18 responses aiohttp could not parse (`BadStatusLine`: the bytes read back began `POST /v1/chat/completions HTTP/1.1`); round-robin (.112) and every matrix cell had none. Cause not known yet. The two GPU nodes were one g6.2xlarge (L4) and one g5.2xlarge (A10G) | reconcile treats the client token count as a lower bound when AIPerf cancelled requests (the server falling short of it still fails), new test in `test_aggregate.py`; `production.sh` records each worker's node and GPU and the summary flags mixed hardware (`ad5deff`). The bnk-epp parse errors stay a failure until explained. Teardown run locally with the same `bnk destroy --yes` |
 
 Run 15 proved everything up to the benchmark matrix on the live cluster: smoke 9/9 (the VIP reached the ENI
 after 7 s), the collector took 6,828 scraped points, Prometheus held 8,155 BNK/TMM series over OTLP, both
@@ -145,6 +146,30 @@ fence on all five ports), then stopped at the runner preflight at no GPU cost. T
 
 Run 17 stopped before any GPU stage: infra 13 min, the Argo CD install 7 min, then smoke. Teardown
 destroyed 95 resources and the leftovers check was empty.
+
+## Production benchmark, run 23 (2026-12-31, Qwen3-8B on one L4 and one A10G, AIPerf 0.15.0)
+
+The first complete run of `tests/bench/production.sh`: 5 reps of each workload on each path, then the
+capacity sweep on bnk-epp and bnk-rr. Mean over the reps, 95% interval from `summary.md`.
+
+| workload | path | req/s | TTFT p99 ms | ITL p99 ms | good (SLO) | prefix hits |
+|---|---|---|---|---|---|---|
+| prefix | bnk-epp (F5 picker, .110) | 1.93 | 838 [717, 960] | 81.3 | 48% | 88.1% |
+| prefix | dynamo-frontend (.111) | 2.00 | 1,110 [674, 1,540] | 80.1 | 48.5% | 86.4% |
+| prefix | bnk-rr (.112) | 1.94 | 1,200 [1,030, 1,380] | 89.9 | 37.2% | 79.9% |
+| prefix | direct | 1.88 | 1,610 [866, 2,360] | 92.2 | 35.3% | 79.7% |
+| mixed | all four | 0.77 to 0.81 | 2,370 to 8,530 (wide intervals) | 88 to 90 | 14 to 23% | 0% |
+
+Significant at 95% (Welch), prefix workload, bnk-epp against bnk-rr: TTFT p99 -30.3%, ITL p99 -9.5%,
+requests within the SLO +28.9%, prefix-cache hit rate +10.2%. Against direct: TTFT p99 -48%, ITL p99
+-11.8%, hit rate +10.5%. On the mixed workload (no shared prefixes) no difference is measurable, as
+expected: there is no cache to steer towards.
+
+SLO capacity (TTFT 500 ms and ITL 50 ms for 95% of requests): below the lowest rate tested (0.25 req/s)
+on both paths: at 0.25 req/s 54.5% (bnk-epp) and 35.0% (bnk-rr) of requests met it. The mean ITL p99 of
+every matrix path was 80 to 92 ms, above the 50 ms bound, so on this hardware the SLO in
+`scenarios.yaml` is out of reach; it suits faster GPUs or a smaller or quantised model. Mixed hardware
+(one L4, one A10G) also sits under every path comparison.
 
 ## Open with F5 (BNK 2.4.3, cne-controller v14.91.12)
 

@@ -73,6 +73,34 @@ def test_end_to_end_report_and_exit_code():
         assert out.returncode == 1 and "bad" in out.stdout, out.stdout
 
 
+def test_reconcile_counts_cancelled_requests_as_a_client_lower_bound():
+    """Run 23: overload cells cancel requests at the grace period; the server made tokens the client
+    never counted. That is a lower bound, not a mismatch; the server falling short still fails."""
+    import shutil
+    fix = HERE / "fixtures" / "aiperf-cell"
+
+    def verdict(osl_scale, log):
+        with tempfile.TemporaryDirectory() as t:
+            d = pathlib.Path(t) / "c"
+            shutil.copytree(fix, d)
+            (d / "scrape_urls.txt").write_text("http://10.244.0.61:8000/metrics\n")  # as production.sh writes it
+            pf = d / "profile_export_aiperf.json"
+            c = json.loads(pf.read_text())
+            c["total_osl"]["avg"] *= osl_scale
+            pf.write_text(json.dumps(c))
+            if log:
+                (d / "aiperf.log").write_text(log)
+            subprocess.run([sys.executable, str(HERE / "reconcile.py"), str(d)], capture_output=True, text=True)
+            return json.loads((d / "verdict.json").read_text())
+
+    line = "19:59:04 NOTICE Phase profiling (profiling) complete | completed=155, cancelled=12, worker_errors=0 | x\n"
+    assert verdict(1.0, None)["fails"] == []                                   # the fixture reconciles as recorded
+    assert "output tokens (total)" in verdict(0.9, None)["fails"]              # 10% short with nothing cancelled
+    v = verdict(0.9, line)
+    assert v["fails"] == [] and v["cancelled_requests"] == 12, v               # cancelled: client is a lower bound
+    assert "output tokens (total)" in verdict(1.2, line)["fails"]              # server short of the client: still a failure
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):

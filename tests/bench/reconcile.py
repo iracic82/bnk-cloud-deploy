@@ -35,6 +35,16 @@ def per_endpoint(metrics, name):
         out[s["endpoint_url"]] = out.get(s["endpoint_url"], 0.0) + s["stats"].get("total", 0.0)
     return out
 
+def cancelled_requests(d):
+    """Requests AIPerf cut off at the end of the grace period: their tokens reach the server's counter
+    but never the client's. Only in aiperf.log's phase line (0.15: no field in the exports)."""
+    import re
+    log = d / "aiperf.log"
+    if not log.exists():
+        return 0
+    m = re.findall(r"Phase profiling \(profiling\) complete \| completed=\d+, cancelled=(\d+)", log.read_text(errors="replace"))
+    return int(m[-1]) if m else 0
+
 def pct(a, b):
     return abs(a - b) / b * 100.0 if a is not None and b else None
 
@@ -68,16 +78,24 @@ def main():
     accepted = counter_total(sm, "vllm:spec_decode_num_accepted_tokens")
     share = per_endpoint(sm, "vllm:generation_tokens")
 
+    cancelled = cancelled_requests(d)
     rows, fails = [], []
-    def row(name, client_v, server_v, note="", limit=None):
+    def row(name, client_v, server_v, note="", limit=None, lower_bound=False):
         diff = pct(client_v, server_v)
         bad = limit is not None and diff is not None and diff > limit
+        if lower_bound and bad:  # client saw only part of what the server made: server short of it is the failure
+            bad = server_v < client_v * (1 - limit / 100.0)
         if bad:
             fails.append(name)
         f = lambda x: "-" if x is None else f"{x:,.3f}"
         rows.append(f"| {name} | {f(client_v)} | {f(server_v)} | {f(diff)} | {'FAIL' if bad else 'ok'} | {note} |")
 
-    row("output tokens (total)", c_osl, s_gen or None, "client-counted vs vLLM generation_tokens", th["output_tokens_diff_pct"])
+    if cancelled:
+        row("output tokens (total)", c_osl, s_gen or None,
+            f"{cancelled} requests cancelled at the grace period: client count is a lower bound, server must not be short of it",
+            th["output_tokens_diff_pct"], lower_bound=True)
+    else:
+        row("output tokens (total)", c_osl, s_gen or None, "client-counted vs vLLM generation_tokens", th["output_tokens_diff_pct"])
     row("per-chunk latency ms (client inter_chunk vs server inter_token)",
         stat(client, "inter_chunk_latency"), ms(s_itl), "both are time between streamed outputs", th["itl_vs_chunk_diff_pct"])
     row("per-token latency ms (client ITL vs server TPOT)", stat(client, "inter_token_latency"), ms(s_tpot), "user-facing speed")
@@ -97,6 +115,7 @@ def main():
         "ttft_p99_ms": stat(client, "time_to_first_token", "p99"),
         "itl_p99_ms": stat(client, "inter_token_latency", "p99"),
         "error_rate_pct": err,
+        "cancelled_requests": cancelled,
         "prompt_tokens_diff_pct": stat(client, "usage_prompt_tokens_diff_pct"),
         "routing_share": {k: round(v / s_gen, 3) for k, v in share.items()} if s_gen else {},
     }
