@@ -39,5 +39,7 @@ jobs:
         run: tests/render.sh
       - name: benchmark statistics (aggregate.py on cells with known answers)
         run: python3 tests/bench/test_aggregate.py
+      - name: production benchmark end to end (real AIPerf cells replayed, no cluster)
+        run: bash tests/bench/test_production.sh
       - name: observability (every collector config through the pinned chart and the collector's own validate)
         run: tests/observability.sh

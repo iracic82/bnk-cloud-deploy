@@ -26,6 +26,7 @@
 # cell failed (all cells still run).
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$HERE/../.."
+trap 'printf "  ✗ failed: %s:%s: %s\n" "${BASH_SOURCE[0]##*/}" "$LINENO" "$BASH_COMMAND" >&2' ERR   # never end silently
 REPS=""; TARGETS=""; WORKLOADS=""; RATES=""; DURATION=""; CAPACITY=1; PLAN=0; PREFLIGHT=0; NS=bnk-bench
 while [[ $# -gt 0 ]]; do case "$1" in
   --cluster) F=$2; shift 2;; --reps) REPS=$2; shift 2;; --targets) TARGETS=$2; shift 2;;
@@ -151,7 +152,8 @@ trap cleanup EXIT
 i=0; FAILED=()
 while IFS=$'\t' read -r kind w t rep rate; do
   i=$((i + 1))
-  id="$(printf '%03d' "$i")-$w-$t-r$rep$([[ "$kind" == capacity ]] && echo "-q$rate")"
+  # no "$([[ ]] && echo)" here: for a matrix cell it returns 1, and set -e ends the run silently (e2e run 52983975293)
+  id="$(printf '%03d' "$i")-$w-$t-r$rep"; [[ "$kind" == capacity ]] && id+="-q$rate"
   if [[ "$kind" == capacity ]]; then
     dur="${DURATION:-$(p capacity.duration_s)}"; mapfile -t A < <(p 'capacity.args[]'); A+=(--request-rate "$rate")
   else
