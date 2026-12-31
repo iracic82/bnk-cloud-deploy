@@ -77,11 +77,29 @@ vip_evidence() {   # the cluster is gone by the time anyone reads the job log: p
 wait_vip() { local s=$SECONDS; until vip_on_eni; do (( SECONDS - s >= VIP_WAIT )) && { vip_evidence; return 1; }; sleep 5; done
   echo "    VIP on the ENI after $(( SECONDS - s )) s" >&2; }
 t "VIP $VIP is on TMM's ENI (cloud mode, via IRSA)" 'wait_vip'
+# The address on the ENI is not the whole data path: in production run 52943062063 the VIP was on the
+# ENI after 6 s and the 20 requests right after it failed (their output was not kept, so the cause is
+# unconfirmed). So: one client pod, a warm-up of up to TRAFFIC_WARMUP s (default 120) until the first
+# good answer, then 20 requests that must all pass. Every attempt's result is kept, and printed on
+# failure, with the route state, because the cluster is gone by the time anyone reads the log.
+TRAFFIC_WARMUP="${TRAFFIC_WARMUP:-120}"
 # shellcheck disable=SC2034  # read inside the eval in t()
-out="$(kubectl -n "$NS" run "curl-$RANDOM" --rm -i --restart=Never --image=curlimages/curl:8.11.1 --command -- \
-  sh -c "ok=0; for i in \$(seq 20); do curl -s -m 3 http://$VIP/hostname && echo && ok=\$((ok+1)); done; echo OK=\$ok" 2>/dev/null || true)"
-t "20/20 requests through the VIP" 'grep -q "OK=20" <<<"$out"'
-t "both echo pods answered (load balanced)" '[[ $(grep -c "^echo-" <<<"$out" | head -1) -ge 2 && $(grep "^echo-" <<<"$out" | sort -u | wc -l) -ge 2 ]]'
+out="$(kubectl -n "$NS" run "curl-$RANDOM" --rm -i --restart=Never --pod-running-timeout=3m --image=curlimages/curl:8.11.1 --command -- \
+  sh -c "s=\$(date +%s); w=0
+    until curl -sf -m 3 -o /dev/null http://$VIP/hostname; do
+      [ \$((\$(date +%s) - s)) -ge $TRAFFIC_WARMUP ] && { echo WARMUP=timeout; break; }; w=\$((w+1)); sleep 2; done
+    echo WARMUP=\$((\$(date +%s) - s))s_after_\${w}_failures
+    ok=0; for i in \$(seq 20); do
+      r=\$(curl -sS -m 3 -w ' code=%{http_code}' http://$VIP/hostname 2>&1) && ok=\$((ok+1)); echo \"\$r\"; done
+    echo OK=\$ok" 2>&1 || true)"
+traffic_evidence() {
+  sed 's/^/    client: /' <<<"$out" | tail -30 >&2
+  kubectl -n "$NS" get gateway,httproute,pods,endpointslices -o wide 2>&1 | sed 's/^/    /' >&2 || true
+  kubectl -n "$NS" get httproute -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.parents[*].conditions[*].type}={.status.parents[*].conditions[*].status}{"\n"}{end}' 2>&1 | sed 's/^/    /' >&2 || true
+}
+grep -o 'WARMUP=[^ ]*' <<<"$out" | sed 's/^/    /' >&2 || true
+t "20/20 requests through the VIP" 'grep -q "OK=20" <<<"$out" || { traffic_evidence; false; }'
+t "both echo pods answered (load balanced)" '[[ $(grep "^echo-" <<<"$out" | sed "s/ code=.*//" | sort -u | wc -l) -ge 2 ]]'
 t "VIP $VIP still on TMM's ENI after the traffic" 'vip_on_eni || { vip_evidence; false; }'
 [[ "$KEEP" == 1 ]] || kubectl delete namespace "$NS" --wait=false >/dev/null
 echo "smoke: $pass passed, $fail failed"; exit $(( fail > 0 ))

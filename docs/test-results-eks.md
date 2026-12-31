@@ -110,9 +110,9 @@ pipeline itself did not change behaviour between run 8 and run 12.
 | in the pod, `kubectl --request-timeout` skips the in-cluster config and dials localhost:8080 | `timeout 20 kubectl` (`0672f3c`, proven in a pod with the installer's image and service account) |
 | a refused licence surfaced only later, in phase 55, as a GatewayClass error | phase 50 waits up to 5 min for `Active` and fails at once on a failed, invalid, expired or revoked state, with F5's message and the fix (`0672f3c`, checked on the live lab) |
 
-## Production runs 13 to 16 (2026-12-30)
+## Production runs 13 to 17 (2026-12-30 and 31)
 
-All four were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
+All five were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
 left the account empty.
 
 | Run | Commit | Where it stopped | Cause | Fix |
@@ -121,6 +121,7 @@ left the account empty.
 | 14 (52752014461) | `a71ae1d` | smoke: VIP not on TMM's ENI within 180 s (20/20 requests through it passed) | the controller's VIP flap, below | 420 s wait plus a recheck after the traffic (`3212fdb`) |
 | 15 (52759276813) | `3212fdb` | bench: bnk-rr sweep at concurrency 16, 2 of 200 requests `ServerDisconnectedError` about 2 ms after they started | vLLM closes idle keep-alive connections after 5 s (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`, the Rust frontend's default too), while pooling clients keep them longer; reusing one vLLM just closed fails the request and vLLM logs nothing. The cluster was gone before the hop that reused it (aiperf or TMM's pool) could be named | keep-alive 620 s on the workers; `bench=none` / `sweep=none` now skip the matrix (GitHub turned the empty inputs into the defaults, so the matrix ran and its failure stopped the run before the production benchmark) |
 | 16 (52789644703) | `6acfd8c` | production: the AIPerf runner pod not Ready within 300 s, before the first cell | not confirmed: the stage printed no pod status and the cluster was gone. Ready comes before the pip install, so the container never started (the install itself takes 33 s in `python:3.12-slim`); the runner asked for 4 CPU on the two 8-vCPU system nodes that BNK and observability share, where the matrix runner had run every cell with 2 | runner at 2 CPU / 4 Gi; `--preflight` starts it before the GPUs come on and keeps it, so a placement problem fails at no GPU cost; on failure it prints the pod's conditions and events and the system nodes' allocations |
+| 17 (52943062063) | `6c8444c` | smoke: 20/20 requests through the VIP failed, with the VIP on TMM's ENI after 6 s (7 of 9 checks passed, and the VIP was still on the ENI afterwards) | not confirmed: the check kept no output from the client, so an empty result (the client pod never ran) and refused requests look the same. Run 15 passed the same check with the VIP on the ENI after 7 s, so a fast VIP alone does not explain it | the check waits up to 120 s (`TRAFFIC_WARMUP`) for a first answer, then needs 20 of 20; every request's result, the client pod's own messages and the route state are printed on failure |
 
 Run 15 proved everything up to the benchmark matrix on the live cluster: smoke 9/9 (the VIP reached the ENI
 after 7 s), the collector took 6,828 scraped points, Prometheus held 8,155 BNK/TMM series over OTLP, both
@@ -131,6 +132,9 @@ came up with 2 workers. Every smoke and prefix cell on all four paths, and the w
 Run 16 passed every stage again up to the production benchmark (smoke, 6,652 scraped points, 8,058
 BNK/TMM series, the fence, Dynamo with 2 workers and completions through both VIPs), then stopped at its
 runner. The GPU window (gpu-on start to gpu-off end) was 16:42 to 17:22 UTC.
+
+Run 17 stopped before any GPU stage: infra 13 min, the Argo CD install 7 min, then smoke. Teardown
+destroyed 95 resources and the leftovers check was empty.
 
 ## Open with F5 (BNK 2.4.3, cne-controller v14.91.12)
 
