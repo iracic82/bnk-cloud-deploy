@@ -83,15 +83,25 @@ t "VIP $VIP is on TMM's ENI (cloud mode, via IRSA)" 'wait_vip'
 # good answer, then 20 requests that must all pass. Every attempt's result is kept, and printed on
 # failure, with the route state, because the cluster is gone by the time anyone reads the log.
 TRAFFIC_WARMUP="${TRAFFIC_WARMUP:-120}"
-# shellcheck disable=SC2034  # read inside the eval in t()
-out="$(kubectl -n "$NS" run "curl-$RANDOM" --rm -i --restart=Never --pod-running-timeout=3m --image=curlimages/curl:8.11.1 --command -- \
+# Not "kubectl run -i --rm": it attaches after the container starts, and a client that finishes in a
+# second loses its output (run 52968168703 kept only kubectl's banner). Run to completion, then read
+# the log, which keeps every line however fast the pod was.
+CLIENT="curl-$RANDOM"
+kubectl -n "$NS" run "$CLIENT" --restart=Never --image=curlimages/curl:8.11.1 --command -- \
   sh -c "s=\$(date +%s); w=0
     until curl -sf -m 3 -o /dev/null http://$VIP/hostname; do
       [ \$((\$(date +%s) - s)) -ge $TRAFFIC_WARMUP ] && { echo WARMUP=timeout; break; }; w=\$((w+1)); sleep 2; done
     echo WARMUP=\$((\$(date +%s) - s))s_after_\${w}_failures
     ok=0; for i in \$(seq 20); do
       r=\$(curl -sS -m 3 -w ' code=%{http_code}' http://$VIP/hostname 2>&1) && ok=\$((ok+1)); echo \"\$r\"; done
-    echo OK=\$ok" 2>&1 || true)"
+    echo OK=\$ok" >/dev/null
+phase=""; for _ in $(seq $(( (TRAFFIC_WARMUP + 240) / 5 ))); do
+  phase="$(kubectl -n "$NS" get pod "$CLIENT" -o jsonpath='{.status.phase}' 2>/dev/null)"
+  [[ "$phase" == Succeeded || "$phase" == Failed ]] && break; sleep 5; done
+# shellcheck disable=SC2034  # read inside the eval in t()
+out="$(kubectl -n "$NS" logs "$CLIENT" 2>&1 || true)"
+[[ "$phase" == Succeeded || "$phase" == Failed ]] || out+=$'\n'"client pod $CLIENT never finished (phase '${phase:-none}'): $(kubectl -n "$NS" describe pod "$CLIENT" 2>&1 | sed -n '/^Events:/,$p' | tail -8)"
+kubectl -n "$NS" delete pod "$CLIENT" --wait=false >/dev/null 2>&1 || true
 traffic_evidence() {
   sed 's/^/    client: /' <<<"$out" | tail -30 >&2
   kubectl -n "$NS" get gateway,httproute,pods,endpointslices -o wide 2>&1 | sed 's/^/    /' >&2 || true
