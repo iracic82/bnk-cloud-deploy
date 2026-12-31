@@ -2,11 +2,12 @@
 // runner image (bin/bnk plus the pinned tools). AWS credentials come from the agent itself (an
 // instance profile, or IRSA for a Kubernetes agent) or from a credentials plugin wrapped around the
 // stages; the engine only needs them in the environment. Secret text credentials: far-pull-b64 and
-// bnk-license-jwt. See docs/integration.md.
+// bnk-license-jwt, bound only in the stages that install. See docs/integration.md.
+// The image is fixed here, by digest, and changes only through a reviewed commit: whoever can start a
+// build must not be able to choose the image the secrets are handed to.
 pipeline {
-  agent { docker { image params.RUNNER_IMAGE; args '--entrypoint=' } }
+  agent { docker { image '123456789012.dkr.ecr.us-east-1.amazonaws.com/bnk-cloud-deploy-runner@sha256:REPLACE_WITH_DIGEST'; args '--entrypoint=' } }
   parameters {
-    string(name: 'RUNNER_IMAGE', defaultValue: '123456789012.dkr.ecr.us-east-1.amazonaws.com/bnk-cloud-deploy-runner@sha256:...')
     string(name: 'CLUSTER', defaultValue: 'clusters/bnk-eks-prod1.yaml')
     choice(name: 'ACTION', choices: ['plan', 'deploy', 'destroy'])
   }
@@ -14,8 +15,6 @@ pipeline {
   environment {
     BNK_INSTALLER = 'pipeline'
     BNK_DEFAULT_STATE_BUCKET = 'my-org-bnk-tfstate'
-    FAR_PULL_B64 = credentials('far-pull-b64')
-    BNK_LICENSE_JWT = credentials('bnk-license-jwt')
   }
   stages {
     stage('doctor') { steps { sh 'bnk doctor' } }
@@ -24,7 +23,12 @@ pipeline {
     }
     stage('deploy') {
       when { expression { params.ACTION == 'deploy' } }
-      steps { sh 'bnk deploy --cluster "$CLUSTER"' }
+      steps {
+        withCredentials([string(credentialsId: 'far-pull-b64', variable: 'FAR_PULL_B64'),
+                         string(credentialsId: 'bnk-license-jwt', variable: 'BNK_LICENSE_JWT')]) {
+          sh 'bnk deploy --cluster "$CLUSTER"'
+        }
+      }
     }
     stage('destroy') {
       when { expression { params.ACTION == 'destroy' } }

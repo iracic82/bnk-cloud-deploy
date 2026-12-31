@@ -1,7 +1,10 @@
 name: plan
 # Pull request: terraform plan for every cluster the change affects, one comment per cluster, updated
-# in place on every push. Plans run in parallel, each with that cluster's own plan role and region
-# (cluster file pipeline.ci, else the repository variables): clusters may live in different accounts.
+# in place on every push. Plans run in parallel, each with that cluster's own plan role and region,
+# so clusters may live in different accounts.
+# A pull request's own files never choose where or as whom its code runs: the runner comes only from
+# the BNK_PLAN_RUNNER variable, and the plan role from the cluster file as it is on the base branch
+# (a new cluster gets AWS_PLAN_ROLE_ARN). Keep self-hosted deploy runners out of reach of PR jobs.
 on:
   pull_request:
     paths: [clusters/**, platforms/**, releases/**, installer/**, lib/**, bin/**]
@@ -20,7 +23,7 @@ jobs:
         env: {BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.sha }}"}
         run: |
           mapfile -t files < <(bin/bnk affected "$BASE" "$HEAD")
-          echo "clusters=$(bin/bnk targets "${files[@]}")" >> "$GITHUB_OUTPUT"
+          echo "clusters=$(bin/bnk targets --from-ref "$BASE" "${files[@]}")" >> "$GITHUB_OUTPUT"   # roles as on the base branch
   plan:
     needs: targets
     if: needs.targets.outputs.clusters != '[]'
@@ -28,7 +31,7 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix: {t: "${{ fromJson(needs.targets.outputs.clusters) }}"}
-    runs-on: ${{ matrix.t.runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.BNK_PLAN_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions: {contents: read, id-token: write, pull-requests: write}
     steps:

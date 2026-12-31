@@ -4,9 +4,14 @@
 # AWS: GitLab OIDC. The AWS SDKs and Terraform read AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE and
 # refresh the credentials themselves, so a long job does not outlive its session.
 # Variables (Settings > CI/CD): AWS_ROLE_ARN, BNK_DEFAULT_STATE_BUCKET; masked + protected:
-# FAR_PULL_B64, BNK_LICENSE_JWT. See docs/integration.md for the IAM trust policy.
+# FAR_PULL_B64, BNK_LICENSE_JWT (protected variables reach only protected branches, so merge-request
+# plans, which need neither, never see them). Give merge requests a plan-only role: AWS_ROLE_ARN as a
+# protected variable for deploy, and a separate unprotected one with read access for plan.
+# See docs/integration.md for the IAM trust policy.
+# The image is fixed here by digest, not taken from a variable: whoever can run a pipeline must not
+# choose the image the secrets are handed to.
 default:
-  image: {name: "$BNK_RUNNER_IMAGE", entrypoint: [""]}   # e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/bnk-cloud-deploy-runner@sha256:...
+  image: {name: "123456789012.dkr.ecr.us-east-1.amazonaws.com/bnk-cloud-deploy-runner@sha256:REPLACE_WITH_DIGEST", entrypoint: [""]}
   id_tokens:
     AWS_OIDC_TOKEN: {aud: https://gitlab.com}            # the audience registered on the IAM OIDC provider
   before_script:

@@ -66,19 +66,20 @@ bnk_config_print() {
 # bnk_ci_targets <file>... : one JSON object per cluster with what a CI system needs to schedule its
 # job (runner, approval environment, AWS roles). Values not in the cluster file are left empty, and
 # the CI wrapper fills them from its own defaults (GitHub: repository variables).
-bnk_ci_targets() {
-  local f
+bnk_ci_targets() {   # [--from-ref <git ref>] <file>...
+  # --from-ref: who runs the jobs and as whom (runner, environments, roles, installer) comes from each
+  # file as it is at <ref>, not from the working tree. A pull request's own edit therefore cannot
+  # choose its runner or role: a cluster that is new in the PR gets the repository defaults ("").
+  local f ref="" sched
+  if [[ "${1:-}" == --from-ref ]]; then ref=$2; shift 2; fi
   for f in "$@"; do
-    yq -o=json -I=0 '{
-      "cluster": "'"$f"'",
-      "name": .name,
-      "region": .aws.region,
-      "runner": (.pipeline.ci.runner // ""),
-      "environment": (.pipeline.ci.environment // ""),
-      "destroy_environment": (.pipeline.ci.destroy_environment // ""),
-      "plan_role_arn": (.pipeline.ci.plan_role_arn // ""),
-      "apply_role_arn": (.pipeline.ci.apply_role_arn // ""),
-      "installer": (.pipeline.installer // "")
-    }' "$f"
+    if [[ -n "$ref" ]]; then sched="$(git show "$ref:$f" 2>/dev/null | yq -o=json -I=0 '.pipeline // {}' 2>/dev/null || true)"
+    else sched="$(yq -o=json -I=0 '.pipeline // {}' "$f")"; fi
+    [[ -n "$sched" && "$sched" != null ]] || sched='{}'
+    yq -o=json -I=0 '{"cluster": "'"$f"'", "name": .name, "region": .aws.region}' "$f" | jq -c --argjson p "$sched" '. + {
+      runner: ($p.ci.runner // ""), environment: ($p.ci.environment // ""),
+      destroy_environment: ($p.ci.destroy_environment // ""),
+      plan_role_arn: ($p.ci.plan_role_arn // ""), apply_role_arn: ($p.ci.apply_role_arn // ""),
+      installer: ($p.installer // "")}'
   done | jq -sc .
 }

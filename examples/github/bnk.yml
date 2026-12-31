@@ -37,10 +37,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with: {role-to-assume: "${{ vars.AWS_ROLE_ARN }}", aws-region: us-east-1, role-duration-seconds: 7200}
-      - uses: iracic82/bnk-cloud-deploy@main          # pin a tag or SHA
-        with:
-          command: ${{ github.event_name == 'pull_request' && 'plan' || 'deploy' }}
-          cluster: ${{ matrix.cluster }}
-        env:
+      # Pinned to a commit: the engine gets your AWS role and secrets, so it changes only when you
+      # change this line. Dependabot (github-actions) proposes new commits for review.
+      - if: github.event_name == 'pull_request'
+        uses: iracic82/bnk-cloud-deploy@a4ed947e82a1e775c90cdfba250d8fe17578570a # main, 2026-12-31
+        with: {command: plan, cluster: "${{ matrix.cluster }}", args: --no-lock}
+      - if: github.event_name != 'pull_request'
+        uses: iracic82/bnk-cloud-deploy@a4ed947e82a1e775c90cdfba250d8fe17578570a # main, 2026-12-31
+        with: {command: deploy, cluster: "${{ matrix.cluster }}"}
+        env:   # only the deploy step sees the secrets
           FAR_PULL_B64: ${{ secrets.FAR_PULL_B64 }}
           BNK_LICENSE_JWT: ${{ secrets.BNK_LICENSE_JWT }}

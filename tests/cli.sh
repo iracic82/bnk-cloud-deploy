@@ -120,6 +120,15 @@ expect "targets: runner from the cluster file" self-hosted "$(jq -r '.[0].runner
 expect "targets: environment from the cluster file" prod "$(jq -r '.[0].environment' <<<"$t")"
 expect "targets: empty where unset (CI default applies)" "" "$(jq -r '.[1].runner' <<<"$t")"
 expect "targets: two clusters" 2 "$(jq length <<<"$t")"
+# pull requests: scheduling fields come from the base ref, never from the PR's own edit
+(cd "$R" && git -c user.email=t@t -c user.name=t add -A >/dev/null && git -c user.email=t@t -c user.name=t commit -qm base --no-verify >/dev/null)
+yq -i '.pipeline.ci.runner = "attacker-runner" | .pipeline.ci.plan_role_arn = "arn:aws:iam::9:role/evil"' "$R/clusters/bnk-eks-cfg.yaml"
+cp "$R/$LAB" "$R/clusters/bnk-eks-new.yaml"; yq -i '.name = "bnk-eks-new" | .pipeline.ci.runner = "attacker-runner"' "$R/clusters/bnk-eks-new.yaml"
+t="$(cd "$R" && bin/bnk targets --from-ref HEAD clusters/bnk-eks-cfg.yaml clusters/bnk-eks-new.yaml)"
+expect "PR edit cannot change the runner" self-hosted "$(jq -r '.[0].runner' <<<"$t")"
+expect "PR edit cannot change the plan role" "" "$(jq -r '.[0].plan_role_arn' <<<"$t")"
+expect "a cluster new in the PR gets the defaults" "" "$(jq -r '.[1].runner' <<<"$t")"
+expect "the PR's own name and region are still used" bnk-eks-new "$(jq -r '.[1].name' <<<"$t")"
 (cd "$R" && bin/bnk help | grep -q '^  deploy ') && ok "help lists deploy" || bad "help lists deploy"
 (cd "$R" && bin/bnk frobnicate >/dev/null 2>&1); expect "unknown command -> 2" 2 "$?"
 

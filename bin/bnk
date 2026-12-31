@@ -22,7 +22,8 @@
 #   doctor        tools against their pins, AWS identity, state access, cluster reachability
 #   setup-tools   install the pinned terraform, kubectl, helm, yq into --dir (default ~/.local/bin)
 #   affected      <base> <head> | --all: cluster files a git change touches (enabled clusters only)
-#   targets       <file>...: CI scheduling info per cluster as JSON (runner, environment, roles)
+#   targets       [--from-ref <ref>] <file>...: CI scheduling info per cluster as JSON (runner, environment,
+#                 roles); --from-ref reads those from each file as it is at <ref> (pull requests)
 #   kubeconfig    point kubectl at the cluster
 #
 # Options (each also reads from the environment variable in brackets, then the cluster file's

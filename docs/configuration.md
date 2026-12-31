@@ -85,6 +85,12 @@ pipeline:
 
 `bin/bnk targets <files>` prints this as the JSON that the workflows turn into a job matrix.
 
+Pull requests are untrusted input, so a pull request's own edit to `pipeline.ci` never decides where
+or as whom its plan runs. Plans run on `BNK_PLAN_RUNNER`, and use the plan role from the cluster file
+as it is on the base branch (`bnk targets --from-ref <base>`). A cluster that is new in the pull
+request gets `AWS_PLAN_ROLE_ARN`. The change takes effect for deploys once it is merged. Keep
+self-hosted deploy runners in a runner group that pull-request jobs cannot use.
+
 A role only trusts the environments it was built for: the apply role from `infra/bootstrap` trusts
 those listed in its `apply_environments` variable. When a cluster names a new environment, add it
 there (or give the cluster its own `apply_role_arn` that trusts it), and create the environment in
@@ -95,6 +101,7 @@ Other repository variables the workflows read:
 | Variable | Effect | Default |
 |---|---|---|
 | `BNK_RUNNER` | runner label for clusters that name none | `ubuntu-24.04` |
+| `BNK_PLAN_RUNNER` | runner label for pull-request plans (never taken from a cluster file) | `ubuntu-24.04` |
 | `BNK_DEPLOY_PARALLEL` | how many clusters one deploy run converges at once | `1` |
 
 ## Tool versions
