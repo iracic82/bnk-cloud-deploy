@@ -85,16 +85,21 @@ runner_ok() { kubectl -n "$NS" exec "$POD" -- test -f /tmp/ready 2>/dev/null; }
 # Free CPU (allocatable minus requests, millicores) on the system nodes, one "node free" line each.
 # Production run 52949695873: both system nodes at 96-98 % requested, and the runner Pending on
 # "Insufficient cpu". Checking first turns a 300 s wait into a clear answer.
-RUNNER_CPU_M=2000
+# The runner's CPU request: a reservation for scheduling, not a cap (no CPU limit), so the client
+# still uses idle CPU on the node. 2000m fitted no system node in runs 52949695873 and 52957471595:
+# with 3 nodes the workloads spread and left 1474m-1918m free on each. AIPerf at <= 3 req/s is light.
+RUNNER_CPU_M="${RUNNER_CPU_M:-1000}"
 system_cpu_free() {
-  local nodes pods
-  nodes="$(kubectl get nodes -l bnk-cloud-deploy/role=system -o json)" || return 1
-  pods="$(kubectl get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed -o json)" || return 1
-  jq -r --argjson pods "$pods" '
-    def m: if . == null then 0 elif endswith("m") then (.[:-1] | tonumber) else (tonumber * 1000) end;
-    .items[] | .metadata.name as $n | (.status.allocatable.cpu | m) as $a
-    | ([$pods.items[] | select(.spec.nodeName == $n) | .spec.containers[].resources.requests.cpu | m] | add // 0) as $r
-    | "\($n) \($a - $r)"' <<<"$nodes"
+  local d rc=0; d="$(mktemp -d)"
+  # files, not --argjson: a cluster's pod list is larger than the kernel's argument limit (run 52957471595)
+  kubectl get nodes -l bnk-cloud-deploy/role=system -o json > "$d/nodes" \
+    && kubectl get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed -o json > "$d/pods" \
+    && jq -r --slurpfile pods "$d/pods" '
+      def m: if . == null then 0 elif endswith("m") then (.[:-1] | tonumber) else (tonumber * 1000) end;
+      .items[] | .metadata.name as $n | (.status.allocatable.cpu | m) as $a
+      | ([$pods[0].items[] | select(.spec.nodeName == $n) | .spec.containers[].resources.requests.cpu | m] | add // 0) as $r
+      | "\($n) \($a - $r)"' "$d/nodes" || rc=1
+  rm -rf "$d"; return $rc
 }
 runner_fits() {
   local free; free="$(system_cpu_free)" || return 0   # cannot tell: let the scheduler decide

@@ -25,7 +25,7 @@ ones the code applies when a field is left out; "required" means there is none.
 | `azs` | required | two availability zones. TMM and its data-path subnets live in the first |
 | `vpc_cidr` | required | VPC range; subnets are carved from it |
 | `kubernetes_version` | required | EKS minor, for example `"1.35"`. The installer's preflight says whether it is in the release's `prerequisites.kubernetes_minors`; a minor outside that list is reported, not refused |
-| `system_nodes.count`, `system_nodes.instance_type` | required | the nodes for BNK's control plane, Argo CD and observability. Two m6i.2xlarge leave no room for the production benchmark's 2-CPU client once observability is on (run 52949695873); the lab uses three. The benchmark preflight says how much CPU each node has free |
+| `system_nodes.count`, `system_nodes.instance_type` | required | the nodes for BNK's control plane, Argo CD and observability. Two m6i.2xlarge leave no room for the production benchmark client once observability is on (run 52949695873); the lab uses three, and the client asks for 1 CPU (`RUNNER_CPU_M`). The benchmark preflight says how much CPU each node has free |
 | `tmm_node.instance_type` | required | the TMM node: at least 16 vCPU, 64 GiB and 4 ENIs (`m6i.4xlarge`) |
 | `system_nodes.instance_type` | required | nodes for the F5 operators, controller, dSSM, observability and the benchmark client |
 | `system_nodes.count` | required | how many. dSSM runs 3 replicas spread over them |

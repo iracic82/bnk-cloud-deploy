@@ -110,9 +110,9 @@ pipeline itself did not change behaviour between run 8 and run 12.
 | in the pod, `kubectl --request-timeout` skips the in-cluster config and dials localhost:8080 | `timeout 20 kubectl` (`0672f3c`, proven in a pod with the installer's image and service account) |
 | a refused licence surfaced only later, in phase 55, as a GatewayClass error | phase 50 waits up to 5 min for `Active` and fails at once on a failed, invalid, expired or revoked state, with F5's message and the fix (`0672f3c`, checked on the live lab) |
 
-## Production runs 13 to 18 (2026-12-30 and 31)
+## Production runs 13 to 19 (2026-12-30 and 31)
 
-All six were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
+All seven were dispatched with `production=5`, `gpu=true`, `teardown=true`. Every teardown passed and
 left the account empty.
 
 | Run | Commit | Where it stopped | Cause | Fix |
@@ -123,6 +123,7 @@ left the account empty.
 | 16 (52789644703) | `6acfd8c` | production: the AIPerf runner pod not Ready within 300 s, before the first cell | not confirmed: the stage printed no pod status and the cluster was gone. Ready comes before the pip install, so the container never started (the install itself takes 33 s in `python:3.12-slim`); the runner asked for 4 CPU on the two 8-vCPU system nodes that BNK and observability share, where the matrix runner had run every cell with 2 | runner at 2 CPU / 4 Gi; `--preflight` starts it before the GPUs come on and keeps it, so a placement problem fails at no GPU cost; on failure it prints the pod's conditions and events and the system nodes' allocations |
 | 17 (52943062063) | `6c8444c` | smoke: 20/20 requests through the VIP failed, with the VIP on TMM's ENI after 6 s (7 of 9 checks passed, and the VIP was still on the ENI afterwards) | not confirmed: the check kept no output from the client, so an empty result (the client pod never ran) and refused requests look the same. Run 15 passed the same check with the VIP on the ENI after 7 s, so a fast VIP alone does not explain it | the check waits up to 120 s (`TRAFFIC_WARMUP`) for a first answer, then needs 20 of 20; every request's result, the client pod's own messages and the route state are printed on failure |
 | 18 (52949695873) | `3875656` | bench-runner preflight, before any GPU came on: the AIPerf runner Pending for 300 s | confirmed by the scheduler: `0/3 nodes are available: ... 2 Insufficient cpu`. The two m6i.2xlarge system nodes had 7630m and 7752m CPU requested (96 % and 98 %) once BNK and the bundled observability stack were up. This also explains run 16 | the lab gets a third system node; the preflight now compares free CPU on each system node with the runner's request and fails in seconds with the numbers and the fix |
+| 19 (52957471595) | `0a6666a` | bench-runner preflight again, before any GPU: runner Pending | confirmed: `0/4 nodes ... 3 Insufficient cpu`. With three system nodes the workloads spread and left 1474m to 1918m free on each, still under the 2000m request. The new fit check had also failed open: the pod list passed to jq as an argument was larger than the kernel's argument limit | runner request 1000m with no CPU limit (a reservation, not a cap); the check reads its inputs from files, tested with a 540 KB pod list |
 
 Run 15 proved everything up to the benchmark matrix on the live cluster: smoke 9/9 (the VIP reached the ENI
 after 7 s), the collector took 6,828 scraped points, Prometheus held 8,155 BNK/TMM series over OTLP, both

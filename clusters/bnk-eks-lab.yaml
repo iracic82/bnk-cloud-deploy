@@ -16,7 +16,7 @@ aws:
     instance_type: m6i.4xlarge # the TMM node: >= 16 vCPU, >= 64 GiB, >= 4 ENIs
   system_nodes: # FLO, controller, dSSM (3 replicas, spread), CWC, observability
     instance_type: m6i.2xlarge
-    count: 3 # 2 were 96-98 % CPU-requested with observability on: no room for the 2-CPU benchmark client (run 52949695873)
+    count: 3 # 2 were 96-98 % CPU-requested with observability on: no room for the benchmark client (run 52949695873)
     root_volume_gib: 80 # images for BNK and the Dynamo frontend; the 20 GiB AMI default hit DiskPressure
   tmm:
     internal_interface: false # true = second TMM leg (ens7) in its own subnet
