@@ -1,0 +1,14 @@
+# Never in the image: state, plans, provider caches, results and anything secret-shaped.
+.git
+**/.terraform
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfplan
+**/backend_override.tf
+tests/bench/results
+**/*.jwt
+**/*.pem
+**/*.key
+**/far*.json
+**/*pull*.json
+.env*

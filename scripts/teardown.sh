@@ -2,6 +2,7 @@
 # Tear a cluster down completely and prove nothing is left that costs money.
 #   scripts/teardown.sh --cluster clusters/bnk-eks-lab.yaml --state-bucket <bucket> --yes
 #   scripts/teardown.sh --cluster ... --local-state --yes      (workstation, state in the module dir)
+#   With neither flag, the state location comes from BNK_STATE_BUCKET or the cluster file (lib/bnk/config.sh).
 # Order matters: delete what controllers turn into AWS resources while the controllers still run
 # (LoadBalancer Services, PVCs), strip BNK finalizers, then terraform destroy, then sweep leftovers.
 set -euo pipefail
@@ -9,7 +10,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; YES=0; BUCKET=""; LOCAL=0
 while [[ $# -gt 0 ]]; do case "$1" in --cluster) F=$2; shift 2;; --state-bucket) BUCKET=$2; shift 2;;
   --local-state) LOCAL=1; shift;; --yes) YES=1; shift;; *) echo "unknown $1"; exit 2;; esac; done
 [[ "$YES" == 1 ]] || { echo "refusing without --yes"; exit 2; }
-N="$(yq -r .name "$F")"; P="$(yq -r .platform "$F")"; R="$(yq -r .aws.region "$F")"; TF="$ROOT/platforms/$P/terraform"
+[[ -z "$BUCKET" || "$LOCAL" == 0 ]] || { echo "--state-bucket and --local-state exclude each other"; exit 2; }
+BNK_ROOT="$ROOT"; export BNK_ROOT
+# shellcheck source=../lib/bnk/config.sh
+source "$ROOT/lib/bnk/config.sh"
+# shellcheck source=../lib/bnk/tf.sh
+source "$ROOT/lib/bnk/tf.sh"
+if [[ -n "$BUCKET" ]]; then export BNK_STATE_BACKEND=s3 BNK_STATE_BUCKET="$BUCKET"; elif [[ "$LOCAL" == 1 ]]; then export BNK_STATE_BACKEND=local; fi
+cd "$ROOT"; bnk_config "$F" || exit 2     # the same state location every other command resolves
+N="$BNK_NAME"; R="$BNK_REGION"; TF="$BNK_TF_DIR"
 API=0  # only ever this cluster's own kubeconfig, never one inherited from the environment
 if aws eks describe-cluster --name "$N" --region "$R" >/dev/null 2>&1; then
   aws eks update-kubeconfig --name "$N" --region "$R" --kubeconfig "/tmp/kc-$N" >/dev/null; export KUBECONFIG="/tmp/kc-$N"
@@ -32,8 +41,7 @@ if [[ "$API" == 1 ]]; then
   kubectl delete pvc --all -A --wait=true --timeout=180s >/dev/null 2>&1 || true
   echo "cluster-side objects that own AWS resources removed"
 fi
-if [[ "$LOCAL" == 1 ]]; then terraform -chdir="$TF" init -input=false >/dev/null
-else terraform -chdir="$TF" init -input=false -reconfigure -backend-config="bucket=$BUCKET" -backend-config="key=$P/$N.tfstate" -backend-config="region=$R" >/dev/null; fi
+tf_init
 # Node groups Terraform never recorded (an apply interrupted after CreateNodegroup, 2026-12-28) would
 # make the cluster delete fail half way: remove them first.
 # Empty or missing state (a run that failed before Terraform created anything) is normal here: under
@@ -46,7 +54,7 @@ for ng in $(aws eks list-nodegroups --cluster-name "$N" --region "$R" --query no
   aws eks delete-nodegroup --cluster-name "$N" --nodegroup-name "$ng" --region "$R" >/dev/null
   aws eks wait nodegroup-deleted --cluster-name "$N" --nodegroup-name "$ng" --region "$R"
 done
-terraform -chdir="$TF" destroy -input=false -auto-approve -var "cluster_file=$ROOT/$F"
+terraform -chdir="$TF" destroy -input=false -auto-approve -var "cluster_file=$([[ "$F" == /* ]] && echo "$F" || echo "$ROOT/$F")"
 # Leftovers Terraform never owned: CSI volumes, and available ENIs tagged for the cluster
 for v in $(aws ec2 describe-volumes --region "$R" --filters "Name=tag-key,Values=kubernetes.io/cluster/$N" Name=status,Values=available --query 'Volumes[].VolumeId' --output text); do
   aws ec2 delete-volume --region "$R" --volume-id "$v" && echo "deleted volume $v"; done

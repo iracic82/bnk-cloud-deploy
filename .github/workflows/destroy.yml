@@ -1,30 +1,44 @@
 name: destroy
-# Manual only, and only with the cluster name typed twice. Removes the BNK objects that hold AWS
-# resources first (LoadBalancer Services, PVCs, CRs with finalizers), then terraform destroy, then
-# sweeps what Terraform never knew about (CSI-provisioned EBS volumes, stray CNI ENIs).
+# Manual only, and only with the cluster name typed twice. bnk destroy removes the BNK objects that
+# hold AWS resources first (LoadBalancer Services, PVCs, CRs with finalizers), then terraform destroy,
+# then sweeps what Terraform never knew about (CSI-provisioned EBS volumes, stray CNI ENIs).
 on:
   workflow_dispatch:
     inputs:
       cluster: {description: "clusters/<name>.yaml", required: true}
       confirm: {description: "type the cluster name again", required: true}
-permissions: {contents: read, id-token: write}
+permissions: {contents: read}
 concurrency: {group: bnk-deploy, cancel-in-progress: false}
 jobs:
-  destroy:
+  target:
     runs-on: ubuntu-24.04
-    environment: bnk-eks-destroy
-    timeout-minutes: 60
+    outputs: {t: "${{ steps.t.outputs.t }}"}
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1", terraform_wrapper: false}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 3600}
-      - name: check confirmation
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./
+        with: {command: setup-tools}
+      - id: t
         env: {F: "${{ inputs.cluster }}", C: "${{ inputs.confirm }}"}
         run: |
-          printf '%s' "$F" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' && [ -f "$F" ] || { echo "::error::not a cluster file"; exit 1; }
-          [ "$(yq -r .name "$F")" = "$C" ] || { echo "::error::confirmation does not match the cluster name"; exit 1; }
-      - name: teardown
-        env: {BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
-        run: scripts/teardown.sh --cluster "${{ inputs.cluster }}" --state-bucket "$BUCKET" --yes
+          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
+          [[ "$(yq -r .name "$F")" == "$C" ]] || { echo "::error::confirmation does not match the cluster name"; exit 1; }
+          echo "t=$(bin/bnk targets "$F" | jq -c '.[0]')" >> "$GITHUB_OUTPUT"
+  destroy:
+    needs: target
+    name: destroy ${{ fromJson(needs.target.outputs.t).name }}
+    runs-on: ${{ fromJson(needs.target.outputs.t).runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    environment: ${{ fromJson(needs.target.outputs.t).destroy_environment || 'bnk-eks-destroy' }}
+    permissions: {contents: read, id-token: write}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ fromJson(needs.target.outputs.t).apply_role_arn || vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ fromJson(needs.target.outputs.t).region }}
+          role-duration-seconds: 3600
+      - uses: ./
+        with: {command: destroy, cluster: "${{ inputs.cluster }}", args: --yes}
+        env:
+          BNK_DEFAULT_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          BNK_DEFAULT_STATE_REGION: ${{ vars.AWS_REGION }}

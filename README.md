@@ -2,8 +2,9 @@
 
 F5 BIG-IP Next for Kubernetes (BNK) on Amazon EKS, run from git. One YAML file describes a cluster.
 A pull request shows the Terraform plan for it; merging builds the cluster, installs BNK and
-smoke-tests traffic through TMM. GitHub Actions does the work, and Argo CD (or the pipeline itself)
-installs BNK. An optional stage adds NVIDIA Dynamo on GPU nodes behind BNK's endpoint picker, with
+smoke-tests traffic through TMM. One command, `bin/bnk`, does all of it; the GitHub Actions workflows,
+the GitHub action and the GitLab and Jenkins examples are thin wrappers around it. Argo CD (or the
+pipeline itself) installs BNK. An optional stage adds NVIDIA Dynamo on GPU nodes behind BNK's endpoint picker, with
 OTLP observability and a benchmark you can quote.
 
 > Not an F5 product. It follows F5's published install flow and BNK's AWS cloud mode, and every
@@ -17,6 +18,8 @@ Tested with BNK 2.4.3, Dynamo 1.8.0, EKS 1.35 in us-east-1.
 |---|---|
 | set up a new AWS account and GitHub repository, then build your first cluster | [docs/getting-started.md](docs/getting-started.md) |
 | run, approve, read and debug the GitHub Actions workflows | [docs/ci-guide.md](docs/ci-guide.md) |
+| drive it from your own GitHub repository, GitLab CI, Jenkins or a laptop | [docs/integration.md](docs/integration.md) |
+| set the state bucket, roles, runners, environments or installer per cluster or for everyone | [docs/configuration.md](docs/configuration.md) |
 | understand and operate the Argo CD install of BNK (UI, sync, upgrade, rollback) | [docs/argocd-guide.md](docs/argocd-guide.md) |
 | look up a field in `clusters/<name>.yaml` | [docs/cluster-file.md](docs/cluster-file.md) |
 | run the inference benchmarks and read the results | [docs/benchmarks.md](docs/benchmarks.md) |
@@ -31,9 +34,12 @@ Tested with BNK 2.4.3, Dynamo 1.8.0, EKS 1.35 in us-east-1.
  ci.yml    lint, render, unit tests    deploy.yml  (approval: bnk-eks)       e2e.yml   the whole path for one
  plan.yml  terraform plan as a PR      ├ terraform apply                               cluster, GPU window,
            comment, TMM-NIC guard      ├ install BNK (Argo CD or pipeline)             benchmark, teardown
-                                       ├ smoke test through a TMM VIP        bench.yml one benchmark run
- every 6 h: drift.yml opens an issue   └ Dynamo, if git turns GPUs on        destroy.yml (approval:
- when a cluster no longer matches git                                                 bnk-eks-destroy)
+                                       ├ smoke test through a TMM VIP        bench.yml matrix or production
+ every 6 h: drift.yml opens an issue   ├ observability, unless mode: off               benchmark
+ when a cluster no longer matches git  └ Dynamo, if git turns GPUs on        destroy.yml (approval:
+ (and closes it when it matches again)                                               bnk-eks-destroy)
+
+ every step above is one bin/bnk command: bnk plan | deploy | e2e | bench | destroy
 ```
 
 GitHub reaches AWS through OIDC, so no AWS keys are stored anywhere. Two roles come from
@@ -66,6 +72,10 @@ whose plan you review before it runs.
 ## Repository layout
 
 ```
+bin/bnk                  the CLI: every stage, every workflow step, every example
+lib/bnk/                 settings resolution, Terraform calls, pinned tool installer (used by bin/bnk and ci/)
+action.yml               the GitHub action: pinned tools, then a bnk command
+examples/                the same engine from your own GitHub repository, GitLab CI and Jenkins
 clusters/                one file per cluster
 releases/                BNK, Dynamo and tool versions
 infra/bootstrap/         once per AWS account: state bucket, GitHub OIDC roles, runner image repository
@@ -91,22 +101,28 @@ The full version, with every value explained, is [docs/getting-started.md](docs/
 4. Copy `clusters/bnk-eks-lab.yaml` to `clusters/bnk-eks-<yours>.yaml`, set `enabled: true`, open a
    pull request, read the plan comment, merge, and approve the deploy.
 
-Or run the whole path from a workstation with the script CI uses. This builds a cluster, installs
-BNK, smoke-tests it and destroys it again:
+Or run it from a workstation with the same command CI uses:
 
 ```sh
+bin/bnk setup-tools --dir ~/.local/bin          # the pinned terraform, kubectl, helm, yq, checksums verified
 eval "$(aws configure export-credentials --profile <sso-profile> --format env)"
-FAR_PULL_JSON=~/cne_pull_64.json BNK_LICENSE_FILE=~/license.jwt \
-  ci/e2e.sh --cluster clusters/bnk-eks-lab.yaml --local-state --no-gpu --teardown
+export FAR_PULL_JSON=~/cne_pull_64.json BNK_LICENSE_FILE=~/license.jwt
+bin/bnk doctor --cluster clusters/bnk-eks-lab.yaml   # tools, credentials, resolved settings
+bin/bnk e2e --cluster clusters/bnk-eks-lab.yaml --local-state --no-gpu --teardown
 ```
+
+`bnk e2e` builds a cluster, installs BNK, smoke-tests it and destroys it again. `bnk deploy`,
+`bnk plan` and `bnk destroy --yes` are the single stages; `bin/bnk help` lists them all.
 
 ## Before you open a pull request
 
 ```sh
+tests/cli.sh                         # bin/bnk against fake terraform, aws and kubectl: settings, plan codes, deploy order
 tests/render.sh                      # every template against fake facts, kustomize builds, affected-cluster logic
 tests/observability.sh               # every collector config through the pinned chart and the collector's own validate
 python3 tests/bench/test_aggregate.py
-shellcheck -x -S warning installer/install.sh installer/lib/*.sh installer/phases/*/*.sh ci/*.sh scripts/*.sh tests/bench/*.sh tests/*.sh apps/*/install.sh
+shellcheck -x -S warning bin/bnk lib/bnk/*.sh installer/install.sh installer/lib/*.sh installer/phases/*/*.sh ci/*.sh scripts/*.sh tests/bench/*.sh tests/*.sh apps/*/install.sh
+actionlint                           # every workflow and the shell inside it
 terraform fmt -check -recursive
 ```
 

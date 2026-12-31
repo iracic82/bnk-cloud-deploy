@@ -1,0 +1,41 @@
+# GitLab CI for a repository of cluster files. Every job runs in the bnk-cloud-deploy runner image
+# (bin/bnk plus the pinned tools, built from the engine's Dockerfile and pushed to a registry you
+# control), so the pipeline is the same few bnk commands as on a laptop.
+# AWS: GitLab OIDC. The AWS SDKs and Terraform read AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE and
+# refresh the credentials themselves, so a long job does not outlive its session.
+# Variables (Settings > CI/CD): AWS_ROLE_ARN, BNK_DEFAULT_STATE_BUCKET; masked + protected:
+# FAR_PULL_B64, BNK_LICENSE_JWT. See docs/integration.md for the IAM trust policy.
+default:
+  image: {name: "$BNK_RUNNER_IMAGE", entrypoint: [""]}   # e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/bnk-cloud-deploy-runner@sha256:...
+  id_tokens:
+    AWS_OIDC_TOKEN: {aud: https://gitlab.com}            # the audience registered on the IAM OIDC provider
+  before_script:
+    - printf '%s' "$AWS_OIDC_TOKEN" > "$CI_BUILDS_DIR/.aws-oidc" && export AWS_WEB_IDENTITY_TOKEN_FILE="$CI_BUILDS_DIR/.aws-oidc"
+    - bnk doctor
+variables:
+  BNK_INSTALLER: pipeline
+  CLUSTER: clusters/bnk-eks-prod1.yaml
+stages: [plan, deploy, destroy]
+
+plan:
+  stage: plan
+  rules: [{if: $CI_PIPELINE_SOURCE == "merge_request_event", changes: [clusters/**/*]}]
+  script:
+    - bnk plan --cluster "$CLUSTER" --no-lock || [ $? -eq 2 ]   # 2 = changes, not a failure
+
+deploy:
+  stage: deploy
+  resource_group: bnk-deploy                        # one deploy at a time, queued, never cancelled
+  environment: {name: bnk-prod}
+  rules: [{if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH, changes: [clusters/**/*]}]
+  timeout: 2h
+  script:
+    - bnk deploy --cluster "$CLUSTER"
+
+destroy:
+  stage: destroy
+  resource_group: bnk-deploy
+  environment: {name: bnk-prod, action: stop}
+  rules: [{if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH, when: manual}]
+  script:
+    - bnk destroy --cluster "$CLUSTER" --yes

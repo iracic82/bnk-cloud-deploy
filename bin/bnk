@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# bnk: one command for the whole lifecycle of a BNK cluster. GitHub Actions, GitLab CI, Jenkins and a
+# laptop all run this; the CI files are thin wrappers around it.
+#
+#   bnk <command> --cluster clusters/<name>.yaml [options]
+#
+# Lifecycle
+#   plan          terraform plan (+ TMM-NIC guard). Exit 0 no changes, 2 changes, 1 error
+#   apply         terraform apply of a fresh, guarded plan, then kubeconfig
+#   install       install or converge BNK (--plan: server-side dry run). Pipeline or Argo CD
+#   smoke         traffic through a TMM VIP, end to end
+#   observability OTLP collectors and backends, as .observability says (--plan, --uninstall)
+#   dynamo        Dynamo + F5 endpoint picker on the GPU nodes (--plan, --uninstall)
+#   deploy        apply, install, smoke, then observability and Dynamo where the cluster file asks
+#   gpu           on | off: the GPU node group for a test window, without changing git
+#   destroy       everything, then prove nothing billable is left (needs --yes)
+#   e2e           the whole path with a GPU window and benchmarks (ci/e2e.sh; see its --help)
+# Benchmarks
+#   bench         matrix | production | run | iperf3 [args]: tests/bench/<that>.sh with --cluster
+# Helpers
+#   config        print every resolved setting and where secrets are expected (no secret values)
+#   doctor        tools against their pins, AWS identity, state access, cluster reachability
+#   setup-tools   install the pinned terraform, kubectl, helm, yq into --dir (default ~/.local/bin)
+#   affected      <base> <head> | --all: cluster files a git change touches (enabled clusters only)
+#   targets       <file>...: CI scheduling info per cluster as JSON (runner, environment, roles)
+#   kubeconfig    point kubectl at the cluster
+#
+# Options (each also reads from the environment variable in brackets, then the cluster file's
+# pipeline: block; see docs/configuration.md)
+#   --cluster <file>          [BNK_CLUSTER_FILE]
+#   --state-bucket <bucket>   [BNK_STATE_BUCKET]   S3 state; --local-state keeps it in the module dir
+#   --state-region <region>   [BNK_STATE_REGION]   the bucket's region, when not the cluster's
+#   --installer <pipeline|argocd>  [BNK_INSTALLER]; argocd also needs BNK_IMAGE, BNK_REPO, BNK_REVISION
+# Secrets come from the environment only: FAR_PULL_JSON (path to the F5 registry key) or FAR_PULL_B64
+# (its contents), and BNK_LICENSE_FILE (path) or BNK_LICENSE_JWT (value).
+set -Eeuo pipefail
+BNK_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")/.." && pwd)"; export BNK_ROOT
+# shellcheck source=../lib/bnk/config.sh
+source "$BNK_ROOT/lib/bnk/config.sh"
+# shellcheck source=../lib/bnk/tf.sh
+source "$BNK_ROOT/lib/bnk/tf.sh"
+# shellcheck source=../lib/bnk/tools.sh
+source "$BNK_ROOT/lib/bnk/tools.sh"
+
+usage() { sed -n '2,/^set -Eeuo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+die() { echo "bnk: $*" >&2; exit 2; }
+say() { echo "== bnk $CMD $BNK_NAME: $*"; }
+
+CMD="${1:-help}"; [[ $# -gt 0 ]] && shift
+ARGS=()
+while [[ $# -gt 0 ]]; do case "$1" in
+  --cluster) BNK_CLUSTER_FILE=$2; shift 2;;
+  --state-bucket) BNK_STATE_BUCKET=$2; BNK_STATE_BACKEND=s3; shift 2;;
+  --state-region) BNK_STATE_REGION=$2; shift 2;;
+  --local-state) BNK_STATE_BACKEND=local; shift;;
+  --installer) BNK_INSTALLER=$2; shift 2;;
+  -h|--help) [[ "$CMD" == e2e ]] && ARGS+=("$1") || { usage; exit 0; }; shift;;
+  *) ARGS+=("$1"); shift;; esac; done
+export BNK_STATE_BACKEND BNK_STATE_BUCKET BNK_STATE_REGION BNK_INSTALLER
+
+need_cluster() {
+  [[ -n "${BNK_CLUSTER_FILE:-}" ]] || die "$CMD needs --cluster clusters/<name>.yaml"
+  cd "$BNK_ROOT"
+  # A cluster file may live outside this repository (a consumer's repo, with the engine checked out
+  # elsewhere or run from the GitHub action): pass it as an absolute path and every stage reads it there.
+  if [[ "$BNK_CLUSTER_FILE" != /* && ! -f "$BNK_CLUSTER_FILE" && -f "$OLDPWD/$BNK_CLUSTER_FILE" ]]; then BNK_CLUSTER_FILE="$OLDPWD/$BNK_CLUSTER_FILE"; fi
+  bnk_config "$BNK_CLUSTER_FILE" || exit 2
+}
+# Secrets arrive as files (FAR_PULL_JSON, BNK_LICENSE_FILE) or as values (FAR_PULL_B64, BNK_LICENSE_JWT:
+# what a CI secret store hands over). Values become 0600 files in a private directory that is
+# removed when bnk exits, however it exits.
+SECRETS_DIR=""
+need_secrets() {
+  if [[ -z "$SECRETS_DIR" && ( -z "${FAR_PULL_JSON:-}" && -n "${FAR_PULL_B64:-}" || -z "${BNK_LICENSE_FILE:-}" && -n "${BNK_LICENSE_JWT:-}" ) ]]; then
+    SECRETS_DIR="$(mktemp -d)"; chmod 700 "$SECRETS_DIR"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$SECRETS_DIR'" EXIT
+  fi
+  if [[ -z "${FAR_PULL_JSON:-}" && -n "${FAR_PULL_B64:-}" ]]; then
+    FAR_PULL_JSON="$SECRETS_DIR/far.json"; (umask 077; printf '%s' "$FAR_PULL_B64" > "$FAR_PULL_JSON")
+  fi
+  if [[ -z "${BNK_LICENSE_FILE:-}" && -n "${BNK_LICENSE_JWT:-}" ]]; then
+    BNK_LICENSE_FILE="$SECRETS_DIR/license.jwt"; (umask 077; printf '%s' "$BNK_LICENSE_JWT" > "$BNK_LICENSE_FILE")
+  fi
+  [[ -n "${FAR_PULL_JSON:-}" && -f "$FAR_PULL_JSON" ]] || die "FAR_PULL_JSON (path to the F5 registry key) or FAR_PULL_B64 (its contents) is required"
+  [[ -n "${BNK_LICENSE_FILE:-}" && -f "$BNK_LICENSE_FILE" ]] || die "BNK_LICENSE_FILE (a path) or BNK_LICENSE_JWT (the value) is required"
+  export FAR_PULL_JSON BNK_LICENSE_FILE
+}
+has_gpus()     { [[ "$(_cf '.aws.gpu_nodes.enabled')" == true ]]; }
+has_dynamo()   { [[ -n "$(_cf .dynamo)" ]]; }
+obs_mode()     { local m; m="$(_cf .observability.mode)"; echo "${m:-off}"; }
+
+do_install() {
+  local plan_only=0 a; for a in "${ARGS[@]}"; do [[ "$a" == --plan ]] && plan_only=1; done
+  need_secrets
+  if [[ "$BNK_INSTALLER" == pipeline ]]; then
+    "$BNK_ROOT/installer/install.sh" --cluster "$BNK_CLUSTER_FILE" --plan
+    (( plan_only )) || "$BNK_ROOT/installer/install.sh" --cluster "$BNK_CLUSTER_FILE"
+  else
+    [[ -n "$BNK_IMAGE" && -n "$BNK_REPO" && -n "$BNK_REVISION" ]] || die "installer argocd needs BNK_IMAGE (runner image ref@digest), BNK_REPO and BNK_REVISION"
+    # The in-cluster Job reads the cluster file from the runner image (this repository at BNK_REVISION):
+    # a file from another repository is not in it. Keep such clusters on the pipeline installer, or
+    # keep their files in a fork of this repository.
+    case "$BNK_CLUSTER_FILE" in /*) [[ "$BNK_CLUSTER_FILE" == "$BNK_ROOT"/* ]] || die "installer argocd needs the cluster file inside this repository (Argo CD syncs it from $BNK_REPO): use --installer pipeline for $BNK_CLUSTER_FILE";; esac
+    BNK_CLUSTER_FILE="${BNK_CLUSTER_FILE#"$BNK_ROOT"/}"
+    (( plan_only )) && { echo "plan: Argo CD would sync bnk-$BNK_NAME at $BNK_REVISION"; return 0; }
+    "$BNK_ROOT/argocd/applications.sh" --cluster "$BNK_CLUSTER_FILE" --image "$BNK_IMAGE" --repo "$BNK_REPO" --revision "$BNK_REVISION" --wait
+  fi
+}
+
+case "$CMD" in
+  help|-h|--help) usage ;;
+  config) need_cluster; bnk_config_print ;;
+  setup-tools)
+    dir="$HOME/.local/bin"; extra=""
+    for ((i=0; i<${#ARGS[@]}; i++)); do case "${ARGS[i]}" in --dir) dir="${ARGS[i+1]}"; i=$((i+1));; --with-awscli) extra=--with-awscli;; esac; done
+    setup_tools "$dir" $extra
+    [[ -z "${GITHUB_PATH:-}" ]] || echo "$dir" >> "$GITHUB_PATH"   # later GitHub steps find them
+    ;;
+  doctor)
+    echo "tools (pins from releases/tools.yaml):"; trc=0; doctor_tools || trc=1
+    echo "AWS:"; if id="$(aws sts get-caller-identity --query Arn --output text 2>/dev/null)"; then echo "  ✓ $id"; else echo "  ✗ no AWS credentials"; trc=1; fi
+    if [[ -n "${BNK_CLUSTER_FILE:-}" ]]; then
+      need_cluster
+      echo "cluster $BNK_NAME ($BNK_REGION):"
+      if [[ "$BNK_STATE_BACKEND" == s3 ]]; then
+        if aws s3api head-object --bucket "$BNK_STATE_BUCKET" --key "$BNK_STATE_KEY" --region "$BNK_STATE_REGION" >/dev/null 2>&1; then echo "  ✓ state s3://$BNK_STATE_BUCKET/$BNK_STATE_KEY"
+        elif aws s3api head-bucket --bucket "$BNK_STATE_BUCKET" --region "$BNK_STATE_REGION" >/dev/null 2>&1; then echo "  · state bucket reachable, no state yet (new cluster)"
+        else echo "  ✗ state bucket $BNK_STATE_BUCKET not reachable in $BNK_STATE_REGION"; trc=1; fi
+      else echo "  · local state in $BNK_TF_DIR"; fi
+      if st="$(aws eks describe-cluster --name "$BNK_NAME" --region "$BNK_REGION" --query cluster.status --output text 2>/dev/null)"; then
+        echo "  ✓ EKS cluster $st"
+        if kubeconfig && kubectl get --raw /readyz >/dev/null 2>&1; then echo "  ✓ Kubernetes API reachable"; else echo "  ✗ Kubernetes API not reachable (api_allowed_cidrs, access entry?)"; trc=1; fi
+      else echo "  · no EKS cluster yet"; fi
+      [[ -n "${FAR_PULL_JSON:-}${FAR_PULL_B64:-}" ]] && echo "  ✓ registry key set" || echo "  · FAR_PULL_JSON / FAR_PULL_B64 unset (needed for install)"
+      [[ -n "${BNK_LICENSE_FILE:-}${BNK_LICENSE_JWT:-}" ]] && echo "  ✓ licence set" || echo "  · BNK_LICENSE_FILE / BNK_LICENSE_JWT unset (needed for install)"
+    fi
+    exit "$trc" ;;
+  affected) "$BNK_ROOT/ci/affected.sh" "${ARGS[@]}" ;;
+  targets) cd "$BNK_ROOT"; [[ ${#ARGS[@]} -gt 0 ]] || { echo "[]"; exit 0; }; bnk_ci_targets "${ARGS[@]}" ;;
+  kubeconfig) need_cluster; kubeconfig && echo "kubectl now points at $BNK_NAME" ;;
+  plan)
+    need_cluster; tf_init
+    out="${BNK_PLAN_FILE:-$BNK_TF_DIR/bnk.tfplan}"; lock=true
+    for a in "${ARGS[@]}"; do [[ "$a" == --no-lock ]] && lock=false; done
+    rc=0; tf_plan "$out" "" "$lock" || rc=$?
+    case "$rc" in 0) say "no changes";; 2) say "changes planned (saved to $out)";; *) say "FAILED"; exit 1;; esac
+    exit "$rc" ;;
+  apply) need_cluster; tf_init; say "terraform apply"; tf_apply ""; kubeconfig ;;
+  gpu)
+    need_cluster; w="${ARGS[0]:-}"; [[ "$w" == on || "$w" == off ]] || die "gpu on | off"
+    tf_init
+    if [[ "$w" == off ]]; then "$BNK_ROOT/apps/dynamo/install.sh" --cluster "$BNK_CLUSTER_FILE" --uninstall || true; fi
+    say "GPU nodes $w (git says $(has_gpus && echo on || echo off); the next plain apply returns to git)"; tf_apply "$w" ;;
+  install) need_cluster; kubeconfig; do_install ;;
+  smoke) need_cluster; kubeconfig; "$BNK_ROOT/tests/smoke.sh" --cluster "$BNK_CLUSTER_FILE" "${ARGS[@]}" ;;
+  observability) need_cluster; kubeconfig; "$BNK_ROOT/apps/observability/install.sh" --cluster "$BNK_CLUSTER_FILE" "${ARGS[@]}" ;;
+  dynamo) need_cluster; kubeconfig; "$BNK_ROOT/apps/dynamo/install.sh" --cluster "$BNK_CLUSTER_FILE" "${ARGS[@]}" ;;
+  deploy)
+    need_cluster; need_secrets; tf_init
+    say "terraform apply"; tf_apply ""; kubeconfig
+    say "install BNK ($BNK_INSTALLER)"; do_install
+    say "smoke test"; "$BNK_ROOT/tests/smoke.sh" --cluster "$BNK_CLUSTER_FILE"
+    if [[ "$(obs_mode)" != off ]]; then
+      say "observability ($(obs_mode))"
+      "$BNK_ROOT/apps/observability/install.sh" --cluster "$BNK_CLUSTER_FILE" --plan
+      "$BNK_ROOT/apps/observability/install.sh" --cluster "$BNK_CLUSTER_FILE"
+    fi
+    if has_gpus && has_dynamo; then say "Dynamo"; "$BNK_ROOT/apps/dynamo/install.sh" --cluster "$BNK_CLUSTER_FILE"
+    else echo "  Dynamo skipped: the cluster file has $(has_gpus || echo "no GPU nodes")$(has_gpus && ! has_dynamo && echo "no dynamo release")"; fi
+    say "done" ;;
+  destroy)
+    need_cluster; yes=0; for a in "${ARGS[@]}"; do [[ "$a" == --yes ]] && yes=1; done
+    (( yes )) || die "destroy removes $BNK_NAME and everything in it: add --yes"
+    if [[ "$BNK_STATE_BACKEND" == s3 ]]; then "$BNK_ROOT/scripts/teardown.sh" --cluster "$BNK_CLUSTER_FILE" --state-bucket "$BNK_STATE_BUCKET" --yes
+    else "$BNK_ROOT/scripts/teardown.sh" --cluster "$BNK_CLUSTER_FILE" --local-state --yes; fi ;;
+  e2e)
+    need_cluster
+    sargs=(); [[ "$BNK_STATE_BACKEND" == s3 ]] && sargs=(--state-bucket "$BNK_STATE_BUCKET") || sargs=(--local-state)
+    need_secrets   # not exec: the secrets directory must outlive e2e.sh and be removed after it
+    "$BNK_ROOT/ci/e2e.sh" --cluster "$BNK_CLUSTER_FILE" "${sargs[@]}" --installer "$BNK_INSTALLER" "${ARGS[@]}" ;;
+  bench)
+    need_cluster; kubeconfig; what="${ARGS[0]:-}"; rest=("${ARGS[@]:1}")
+    case "$what" in
+      matrix|production) exec "$BNK_ROOT/tests/bench/$what.sh" --cluster "$BNK_CLUSTER_FILE" "${rest[@]}" ;;
+      run|iperf3) exec "$BNK_ROOT/tests/bench/$what.sh" "${rest[@]}" ;;
+      *) die "bench matrix | production | run | iperf3 [args]" ;;
+    esac ;;
+  *) echo "bnk: unknown command '$CMD'" >&2; usage >&2; exit 2 ;;
+esac

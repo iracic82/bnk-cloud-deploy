@@ -89,6 +89,24 @@ octet (the lab's are `10.60.10.110` to `.112`).
 
 [observability.md](observability.md) describes what each mode installs.
 
+## `pipeline` (optional)
+
+How CI handles this cluster: where its Terraform state lives, which roles and runners its jobs use,
+and who installs BNK. Leave it out and the repository-wide defaults apply. Every field, its fallback
+and the order in which flags, variables and this block are read are in
+[configuration.md](configuration.md).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `state.bucket` | the `TF_STATE_BUCKET` variable | S3 bucket for this cluster's state |
+| `state.key` | `<platform>/<name>.tfstate` | object key in that bucket |
+| `state.region` | the `AWS_REGION` variable in CI, else `aws.region` | the bucket's region |
+| `state.backend` | `s3` when there is a bucket, else `local` | |
+| `admin_role_arns` | the `EKS_ADMIN_ROLE_ARNS` variable | IAM roles that get EKS cluster-admin |
+| `permissions_boundary_arn` | the `AWS_PERMISSIONS_BOUNDARY_ARN` variable | boundary on the roles Terraform creates |
+| `installer` | `argocd` in this repository's workflows, `pipeline` elsewhere | who installs BNK |
+| `ci.runner`, `ci.environment`, `ci.destroy_environment`, `ci.plan_role_arn`, `ci.apply_role_arn` | the repository variables | per-cluster GitHub runner, approval environments and AWS roles |
+
 ## Changing a field later
 
 Every change goes through a pull request, and the plan comment shows what it does in AWS before
@@ -97,6 +115,6 @@ the plan job blocks a plan that would detach TMM's interface.
 
 `bnk`, `bnk_tmm` and `inference` change no AWS resources: `deploy` applies them by re-running the
 installer and, with GPUs on, the Dynamo stage. `observability.mode` and `observability.tempo`
-change Tempo's S3 bucket in Terraform, but `deploy` does not install the observability stack
-itself; today only `e2e` does. On a cluster `deploy` built, install or update it from a workstation
-with `apps/observability/install.sh --cluster clusters/<name>.yaml` ([observability.md](observability.md)).
+change Tempo's S3 bucket in Terraform, and `deploy` then installs or updates the observability stack
+(any mode but `off`). To do only that step: `bin/bnk observability --cluster clusters/<name>.yaml`
+([observability.md](observability.md)).

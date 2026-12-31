@@ -1,0 +1,72 @@
+# The one way into bnk-cloud-deploy from any GitHub Actions workflow, this repository's or yours:
+#
+#   - uses: aws-actions/configure-aws-credentials@<sha>   # your role, your account, your runner
+#     with: {role-to-assume: ..., aws-region: ...}
+#   - uses: iracic82/bnk-cloud-deploy@v1
+#     with:
+#       command: deploy
+#       cluster: clusters/bnk-eks-prod1.yaml                # a file in your repository
+#     env:
+#       FAR_PULL_B64: ${{ secrets.FAR_PULL_B64 }}
+#       BNK_LICENSE_JWT: ${{ secrets.BNK_LICENSE_JWT }}
+#
+# It installs the pinned tools (cached per runner OS and tools.yaml), then runs bin/bnk from the
+# version of this repository you referenced. Every setting bin/bnk reads (BNK_STATE_BUCKET,
+# BNK_INSTALLER, ...) can be set as env on the step, or in the cluster file's pipeline: block.
+name: bnk-cloud-deploy
+description: Plan, deploy, test, benchmark and destroy F5 BIG-IP Next for Kubernetes on EKS from a cluster file
+author: Igor Racic
+branding: {icon: cloud, color: red}
+inputs:
+  command:
+    description: "bin/bnk command: plan, apply, install, smoke, observability, dynamo, deploy, gpu, destroy, e2e, bench, config, doctor, setup-tools"
+    required: true
+  cluster:
+    description: "the cluster file, relative to the workspace (or absolute)"
+    required: false
+    default: ""
+  args:
+    description: "extra arguments, split on whitespace (e.g. --plan, on, --yes). For an argument with spaces in it, run bin/bnk in a step of your own after command: setup-tools"
+    required: false
+    default: ""
+  tools-dir:
+    description: "where the pinned tools go (added to PATH)"
+    required: false
+    default: ""
+outputs:
+  exit-code:
+    description: "the command's exit code (plan: 0 no changes, 2 changes)"
+    value: ${{ steps.run.outputs.exit-code }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: |
+        echo "dir=${INPUT_TOOLS_DIR:-$RUNNER_TOOL_CACHE/bnk-cloud-deploy}" >> "$GITHUB_OUTPUT"
+        echo "hash=$(sha256sum "$GITHUB_ACTION_PATH/releases/tools.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      env: {INPUT_TOOLS_DIR: "${{ inputs.tools-dir }}"}
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.dir }}
+        key: bnk-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.hash }}
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/bin/bnk" setup-tools --dir "$DIR"'
+      env: {DIR: "${{ steps.key.outputs.dir }}"}
+    - id: run
+      if: inputs.command != 'setup-tools'
+      shell: bash
+      env:
+        CMD: ${{ inputs.command }}
+        CLUSTER: ${{ inputs.cluster }}
+        ARGS: ${{ inputs.args }}
+      run: |
+        set +e   # bin/bnk turns secret values (FAR_PULL_B64, BNK_LICENSE_JWT) into files it removes on exit
+        c=(); if [[ -n "$CLUSTER" ]]; then f="$CLUSTER"; [[ "$f" == /* ]] || f="$GITHUB_WORKSPACE/$f"; c=(--cluster "$f"); fi
+        read -r -a a <<<"$ARGS"
+        "$GITHUB_ACTION_PATH/bin/bnk" "$CMD" "${c[@]}" "${a[@]}"
+        rc=$?
+        echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+        # plan's 2 means "changes", not failure
+        if [[ "$CMD" == plan && "$rc" == 2 ]]; then exit 0; fi
+        exit "$rc"

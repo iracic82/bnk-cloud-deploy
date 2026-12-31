@@ -1,8 +1,8 @@
 name: e2e
-# On demand: the whole path for one cluster file, with ci/e2e.sh doing the work (the same script runs
-# on a laptop). infra -> BNK -> smoke -> GPU on -> Dynamo -> bench (client + server reconciled) -> GPU off.
-# GPU off runs even when a step fails. "teardown" destroys the cluster afterwards, pass or fail, in a
-# separate job behind the bnk-eks-destroy environment and a typed confirmation (as destroy.yml).
+# On demand: the whole path for one cluster file through bin/bnk e2e (ci/e2e.sh; the same command
+# runs on a laptop). infra -> BNK -> smoke -> GPU on -> Dynamo -> bench (client + server reconciled)
+# -> GPU off. GPU off runs even when a step fails. "teardown" destroys the cluster afterwards, pass or
+# fail, in a separate job behind the destroy environment and a typed confirmation (as destroy.yml).
 on:
   workflow_dispatch:
     inputs:
@@ -11,23 +11,50 @@ on:
       sweep: {description: "targets that get the concurrency sweep, or none (an empty value means the default)", required: false, default: "bnk-rr bnk-epp"}
       production: {description: "production benchmark reps (empty = skip; 5 = about 2.5 h of GPU time)", required: false, default: ""}
       gpu: {description: "run the GPU stages (Dynamo + bench)", type: boolean, default: true}
-      teardown: {description: "destroy the cluster at the end (separate job, bnk-eks-destroy approval)", type: boolean, default: false}
+      teardown: {description: "destroy the cluster at the end (separate job, destroy environment approval)", type: boolean, default: false}
       confirm: {description: "teardown only: type the cluster name", required: false, default: ""}
-permissions: {contents: read, id-token: write}
+permissions: {contents: read}
 concurrency: {group: bnk-deploy, cancel-in-progress: false}   # shares the lock with deploy and destroy
+env:
+  BNK_DEFAULT_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  BNK_DEFAULT_STATE_REGION: ${{ vars.AWS_REGION }}
+  BNK_DEFAULT_ADMIN_ROLE_ARNS: ${{ vars.EKS_ADMIN_ROLE_ARNS }}
+  BNK_DEFAULT_PERMISSIONS_BOUNDARY_ARN: ${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}
+  BNK_DEFAULT_INSTALLER: ${{ vars.BNK_INSTALLER || 'argocd' }}
 jobs:
+  target:
+    runs-on: ubuntu-24.04
+    outputs:
+      t: ${{ steps.t.outputs.t }}
+      argocd: ${{ steps.t.outputs.argocd }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./
+        with: {command: setup-tools}
+      - id: t
+        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench != 'none' && inputs.bench || '' }}", SWEEP: "${{ inputs.sweep != 'none' && inputs.sweep || '' }}", PROD: "${{ inputs.production }}"}
+        run: |
+          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
+          for w in $BENCH; do [[ "$w" =~ ^(smoke|prefix|sweep)$ ]] || { echo "::error::unknown workload '$w'"; exit 1; }; done
+          for t in $SWEEP; do [[ "$t" =~ ^(direct|bnk-rr|bnk-epp|dynamo-frontend)$ ]] || { echo "::error::unknown target '$t'"; exit 1; }; done
+          [[ "$BENCH$SWEEP" != *$'\n'* ]] || { echo "::error::newline in a list"; exit 1; }
+          [[ -z "$PROD" || "$PROD" =~ ^[1-9][0-9]?$ ]] || { echo "::error::production: a number of reps, 1 to 99"; exit 1; }
+          t="$(bin/bnk targets "$F" | jq -c '.[0]')"
+          echo "t=$t" >> "$GITHUB_OUTPUT"
+          echo "argocd=$(jq --arg d "$BNK_DEFAULT_INSTALLER" '(.installer // "" | if . == "" then $d else . end) == "argocd"' <<<"$t")" >> "$GITHUB_OUTPUT"
   image:
     # The installer runner image for exactly this commit, referenced by digest (Argo CD mode). It goes
     # to the account's private ECR repo (infra/bootstrap): EKS nodes pull it with their node role, so
     # the cluster needs no registry credentials. Tags are immutable: a rerun reuses the pushed image.
-    if: vars.BNK_INSTALLER != 'pipeline'
+    needs: target
+    if: needs.target.outputs.argocd == 'true'
     runs-on: ubuntu-24.04
     environment: bnk-eks
     permissions: {contents: read, id-token: write}
     outputs: {ref: "${{ steps.ref.outputs.ref }}"}
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
       - id: ref
         env: {REPO_URL: "${{ vars.RUNNER_IMAGE_REPO }}", SHA: "${{ github.sha }}"}
@@ -39,98 +66,79 @@ jobs:
           digest="$(aws ecr describe-images --repository-name "${REPO_URL#*/}" --image-ids imageTag="$SHA" --query 'imageDetails[0].imageDigest' --output text)"
           echo "ref=$REPO_URL@$digest" >> "$GITHUB_OUTPUT"
   e2e:
-    needs: [image]
+    needs: [target, image]
     # !cancelled(), not always(): an always() job ignores Cancel (GitHub docs, workflow cancellation).
-    if: ${{ !cancelled() && needs.image.result != 'failure' }}
-    runs-on: ubuntu-24.04
-    environment: bnk-eks
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.image.result != 'failure' }}
+    name: e2e ${{ fromJson(needs.target.outputs.t).name }}
+    runs-on: ${{ fromJson(needs.target.outputs.t).runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    environment: ${{ fromJson(needs.target.outputs.t).environment || 'bnk-eks' }}
+    permissions: {contents: read, id-token: write}
     timeout-minutes: 345 # GitHub-hosted jobs stop at 360; the production benchmark needs most of it
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1", terraform_wrapper: false}
-      - uses: azure/setup-helm@v4
-        with: {version: v3.19.0}
-      - uses: azure/setup-kubectl@v4
-        with: {version: v1.35.0}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 21600}
-      - name: validate inputs
-        id: validate
-        env: {F: "${{ inputs.cluster }}", BENCH: "${{ inputs.bench != 'none' && inputs.bench || '' }}", SWEEP: "${{ inputs.sweep != 'none' && inputs.sweep || '' }}", PROD: "${{ inputs.production }}"}
-        run: |
-          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
-          for w in $BENCH; do [[ "$w" =~ ^(smoke|prefix|sweep)$ ]] || { echo "::error::unknown workload '$w'"; exit 1; }; done
-          for t in $SWEEP; do [[ "$t" =~ ^(direct|bnk-rr|bnk-epp|dynamo-frontend)$ ]] || { echo "::error::unknown target '$t'"; exit 1; }; done
-          [[ "$BENCH$SWEEP" != *$'\n'* ]] || { echo "::error::newline in a list"; exit 1; }
-          [[ -z "$PROD" || "$PROD" =~ ^[1-9][0-9]?$ ]] || { echo "::error::production: a number of reps, 1 to 99"; exit 1; }
-      - name: secrets
-        env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}
-        run: |
-          [ -n "$FAR_PULL_B64" ] && [ -n "$BNK_LICENSE_JWT" ] || { echo "::error::FAR_PULL_B64 and BNK_LICENSE_JWT secrets are required"; exit 1; }
-          umask 077; printf '%s' "$FAR_PULL_B64" > "$RUNNER_TEMP/far.json"; printf '%s' "$BNK_LICENSE_JWT" > "$RUNNER_TEMP/license.jwt"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ fromJson(needs.target.outputs.t).apply_role_arn || vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ fromJson(needs.target.outputs.t).region }}
+          role-duration-seconds: 21600
+      - uses: ./
+        with: {command: setup-tools}
       - name: e2e
         env:
-          F: "${{ inputs.cluster }}"
+          F: ${{ inputs.cluster }}
           # none = skip: GitHub turns an empty dispatch input into its default (run 52759276813)
-          BENCH: "${{ inputs.bench != 'none' && inputs.bench || '' }}"
-          SWEEP: "${{ inputs.sweep != 'none' && inputs.sweep || '' }}"
-          PROD: "${{ inputs.production }}"
-          GPU: "${{ inputs.gpu }}"
-          INSTALLER: "${{ vars.BNK_INSTALLER == 'pipeline' && 'pipeline' || 'argocd' }}"
-          BUCKET: "${{ vars.TF_STATE_BUCKET }}"
-          ADMINS: "${{ vars.EKS_ADMIN_ROLE_ARNS }}"
-          BOUNDARY: "${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}"
-          GPU_MARK: "${{ runner.temp }}/gpu-on"
-          FAR_PULL_JSON: "${{ runner.temp }}/far.json"
-          BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"
-          IMAGE: "${{ needs.image.outputs.ref }}"
-          REPO: "git@github.com:${{ github.repository }}.git"
-          ARGOCD_REPO_SSH_KEY: "${{ secrets.ARGOCD_REPO_SSH_KEY }}"
-          REV: "${{ github.sha }}"
+          BENCH: ${{ inputs.bench != 'none' && inputs.bench || '' }}
+          SWEEP: ${{ inputs.sweep != 'none' && inputs.sweep || '' }}
+          PROD: ${{ inputs.production }}
+          GPU: ${{ inputs.gpu }}
+          GPU_MARK: ${{ runner.temp }}/gpu-on
+          FAR_PULL_B64: ${{ secrets.FAR_PULL_B64 }}
+          BNK_LICENSE_JWT: ${{ secrets.BNK_LICENSE_JWT }}
+          ARGOCD_REPO_SSH_KEY: ${{ secrets.ARGOCD_REPO_SSH_KEY }}
+          BNK_IMAGE: ${{ needs.image.outputs.ref }}
+          BNK_REPO: git@github.com:${{ github.repository }}.git
+          BNK_REVISION: ${{ github.sha }}
         run: |
-          args=(--cluster "$F" --state-bucket "$BUCKET" --installer "$INSTALLER" --bench "$BENCH" --sweep "$SWEEP")
-          [ -z "$PROD" ] || args+=(--production "$PROD")
-          [ "$GPU" = true ] || args+=(--no-gpu)
-          ci/e2e.sh "${args[@]}"
+          args=(--cluster "$F" --bench "$BENCH" --sweep "$SWEEP")
+          [[ -z "$PROD" ]] || args+=(--production "$PROD")
+          [[ "$GPU" == true ]] || args+=(--no-gpu)
+          bin/bnk e2e "${args[@]}"
       - name: GPU backstop
         # A cancelled or timed-out job can kill ci/e2e.sh before its EXIT trap turns the GPUs off.
         # Delete any GPU node group directly; the next terraform plan drops it from state.
         # Acts only when this run switched the GPUs on (marker from ci/e2e.sh) and git does not want them.
-        if: always() && steps.validate.outcome == 'success'
+        if: always()
         env: {F: "${{ inputs.cluster }}", GPU_MARK: "${{ runner.temp }}/gpu-on"}
         run: |
-          [ -f "$GPU_MARK" ] || { echo "GPUs were not left on by this run"; exit 0; }
-          [ "$(yq -r '.aws.gpu_nodes.enabled // false' "$F")" != true ] || { echo "git wants GPU nodes: leaving them"; exit 0; }
+          [[ -f "$GPU_MARK" ]] || { echo "GPUs were not left on by this run"; exit 0; }
+          [[ "$(yq -r '.aws.gpu_nodes.enabled // false' "$F")" != true ]] || { echo "git wants GPU nodes: leaving them"; exit 0; }
           n="$(yq -r .name "$F")"; r="$(yq -r .aws.region "$F")"
           aws eks describe-cluster --name "$n" --region "$r" >/dev/null 2>&1 || exit 0
+          # shellcheck disable=SC2016  # the backticks are a JMESPath literal, not a command
           for g in $(aws eks list-nodegroups --cluster-name "$n" --region "$r" --query 'nodegroups[?contains(@, `-gpu-`)]' --output text); do
             echo "::warning::GPU node group $g still present: deleting"; aws eks delete-nodegroup --cluster-name "$n" --nodegroup-name "$g" --region "$r" >/dev/null
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: {name: "e2e-bench", path: tests/bench/results/, if-no-files-found: ignore}
-      - name: wipe secrets
-        if: always()
-        run: rm -f "$RUNNER_TEMP/far.json" "$RUNNER_TEMP/license.jwt"
   teardown:
     # Same gate as destroy.yml: its own protected environment plus the typed cluster name. always() on
     # purpose: it must run after a cancelled e2e, and must not be cancelled half way through a destroy.
-    needs: [e2e]
-    if: always() && inputs.teardown && needs.e2e.result != 'skipped'
-    runs-on: ubuntu-24.04
-    environment: bnk-eks-destroy
+    needs: [target, e2e]
+    if: always() && inputs.teardown && needs.target.result == 'success' && needs.e2e.result != 'skipped'
+    runs-on: ${{ fromJson(needs.target.outputs.t).runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    environment: ${{ fromJson(needs.target.outputs.t).destroy_environment || 'bnk-eks-destroy' }}
+    permissions: {contents: read, id-token: write}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1", terraform_wrapper: false}
-      - uses: azure/setup-kubectl@v4
-        with: {version: v1.35.0}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 7200}
-      - env: {F: "${{ inputs.cluster }}", C: "${{ inputs.confirm }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
-        run: |
-          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
-          [ "$(yq -r .name "$F")" = "$C" ] || { echo "::error::confirm does not match the cluster name"; exit 1; }
-          scripts/teardown.sh --cluster "$F" --state-bucket "$BUCKET" --yes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: check confirmation
+        env: {F: "${{ inputs.cluster }}", C: "${{ inputs.confirm }}"}
+        run: '[[ "$(yq -r .name "$F")" == "$C" ]] || { echo "::error::confirm does not match the cluster name"; exit 1; }'
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ fromJson(needs.target.outputs.t).apply_role_arn || vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ fromJson(needs.target.outputs.t).region }}
+          role-duration-seconds: 7200
+      - uses: ./
+        with: {command: destroy, cluster: "${{ inputs.cluster }}", args: --yes}

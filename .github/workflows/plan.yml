@@ -1,37 +1,72 @@
 name: plan
-# Pull request: terraform plan for every cluster the change affects, posted as one PR comment.
-# Read-only role (plan), assumed through GitHub OIDC: no AWS keys exist anywhere.
+# Pull request: terraform plan for every cluster the change affects, one comment per cluster, updated
+# in place on every push. Plans run in parallel, each with that cluster's own plan role and region
+# (cluster file pipeline.ci, else the repository variables): clusters may live in different accounts.
 on:
   pull_request:
-    paths: [clusters/**, platforms/**, releases/**, installer/**]
-permissions: {contents: read, id-token: write, pull-requests: write}
+    paths: [clusters/**, platforms/**, releases/**, installer/**, lib/**, bin/**]
+permissions: {contents: read}
 concurrency: {group: "plan-${{ github.event.pull_request.number }}", cancel-in-progress: true}
 jobs:
-  plan:
+  targets:
     runs-on: ubuntu-24.04
+    outputs: {clusters: "${{ steps.t.outputs.clusters }}"}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {fetch-depth: 0}
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1", terraform_wrapper: false}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_PLAN_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
-      - name: plan affected clusters
-        env: {BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.sha }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+      - uses: ./
+        with: {command: setup-tools}
+      - id: t
+        env: {BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.sha }}"}
         run: |
-          echo "## terraform plan" > "$RUNNER_TEMP/comment.md"
-          for f in $(ci/affected.sh "$BASE" "$HEAD"); do
-            n="$(yq -r .name "$f")"; tf="platforms/$(yq -r .platform "$f")/terraform"
-            terraform -chdir="$tf" init -input=false -reconfigure -backend-config="bucket=$BUCKET" \
-              -backend-config="key=$(yq -r .platform "$f")/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}" >/dev/null
-            terraform -chdir="$tf" plan -input=false -lock=false -no-color -out="$RUNNER_TEMP/$n.tfplan" -var "cluster_file=$PWD/$f" > "$RUNNER_TEMP/$n.plan" 2>&1 || true
-            [ -f "$RUNNER_TEMP/$n.tfplan" ] && { tests/tf-guard.sh "$tf" "$RUNNER_TEMP/$n.tfplan" >> "$RUNNER_TEMP/$n.plan" 2>&1 || echo "GUARD_FAILED" >> "$RUNNER_TEMP/guard"; }
-            { echo "### $n"; grep -E '^Plan:|No changes|Error' "$RUNNER_TEMP/$n.plan" | head -5
-              echo '<details><summary>full plan</summary>'; echo; echo '```'; tail -c 60000 "$RUNNER_TEMP/$n.plan"; echo '```'; echo '</details>'; } >> "$RUNNER_TEMP/comment.md"
-          done
+          mapfile -t files < <(bin/bnk affected "$BASE" "$HEAD")
+          echo "clusters=$(bin/bnk targets "${files[@]}")" >> "$GITHUB_OUTPUT"
+  plan:
+    needs: targets
+    if: needs.targets.outputs.clusters != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: {t: "${{ fromJson(needs.targets.outputs.clusters) }}"}
+    runs-on: ${{ matrix.t.runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    permissions: {contents: read, id-token: write, pull-requests: write}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with: {role-to-assume: "${{ matrix.t.plan_role_arn || vars.AWS_PLAN_ROLE_ARN }}", aws-region: "${{ matrix.t.region }}"}
+      - id: plan
+        uses: ./
+        continue-on-error: true
+        with: {command: plan, cluster: "${{ matrix.t.cluster }}", args: --no-lock}
+        env:
+          BNK_DEFAULT_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          BNK_DEFAULT_STATE_REGION: ${{ vars.AWS_REGION }}
+          BNK_DEFAULT_ADMIN_ROLE_ARNS: ${{ vars.EKS_ADMIN_ROLE_ARNS }}
+          BNK_DEFAULT_PERMISSIONS_BOUNDARY_ARN: ${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}
+          BNK_PLAN_FILE: ${{ runner.temp }}/plan.tfplan
       - name: comment
-        env: {GH_TOKEN: "${{ github.token }}"}
-        run: gh pr comment "${{ github.event.pull_request.number }}" --edit-last --body-file "$RUNNER_TEMP/comment.md" || gh pr comment "${{ github.event.pull_request.number }}" --body-file "$RUNNER_TEMP/comment.md"
-
-      - name: fail on a guarded change
-        run: '[ ! -f "$RUNNER_TEMP/guard" ] || { echo "::error::a plan would detach the TMM NIC (see the PR comment)"; exit 1; }'
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.t.name }}
+          PR: ${{ github.event.pull_request.number }}
+          RC: ${{ steps.plan.outputs.exit-code }}
+          PLANFILE: ${{ runner.temp }}/plan.tfplan
+          CL: ${{ matrix.t.cluster }}
+        run: |
+          marker="<!-- bnk-plan:$NAME -->"
+          case "$RC" in 0) head="no changes";; 2) head="changes";; *) head="plan failed or the TMM guard refused it, see the job log";; esac
+          tfdir="platforms/$(yq -r .platform "$CL")/terraform"
+          { echo "$marker"; echo "### terraform plan: $NAME ($head)"
+            if [[ "$RC" == 0 || "$RC" == 2 ]] && [[ -f "$PLANFILE" ]]; then
+              terraform -chdir="$tfdir" show -no-color "$PLANFILE" > plan.txt 2>&1 || true
+              grep -E '^Plan:|No changes' plan.txt | head -3
+              echo '<details><summary>full plan</summary>'; echo; echo '```'; tail -c 60000 plan.txt; echo '```'; echo '</details>'
+            fi; } > comment.md
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate -q ".[] | select(.body | startswith(\"$marker\")) | .id" | head -1)"
+          if [[ -n "$id" ]]; then gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md >/dev/null
+          else gh pr comment "$PR" --body-file comment.md; fi
+      - name: verdict
+        if: steps.plan.outcome == 'failure'
+        run: echo "::error::plan for ${{ matrix.t.name }} failed or would detach the TMM NIC" && exit 1

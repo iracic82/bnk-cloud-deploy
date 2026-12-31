@@ -1,21 +1,29 @@
 name: ci
-# Every pull request: lint, static checks, and render every template against fake facts.
+# Every pull request and push to main: lint, static checks, the CLI against fakes, every template
+# rendered against fake facts, the benchmark statistics and every collector config. No cloud access.
 on: {pull_request: {}, push: {branches: [main]}}
 permissions: {contents: read}
+concurrency: {group: "ci-${{ github.ref }}", cancel-in-progress: true}
 jobs:
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {fetch-depth: 0} # tests/render.sh replays a known commit range through ci/affected.sh
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1"}
-      - name: tools
-        run: |
-          sudo snap install yq
-          sudo apt-get install -y shellcheck gettext-base jq >/dev/null
+      - name: pinned tools (releases/tools.yaml)
+        uses: ./
+        with: {command: setup-tools}
+      - name: system packages
+        run: sudo apt-get install -y shellcheck gettext-base jq >/dev/null
       - name: shellcheck
-        run: shellcheck -x -S warning installer/install.sh installer/lib/*.sh installer/phases/*/*.sh ci/*.sh scripts/*.sh tests/bench/*.sh tests/*.sh apps/*/install.sh
+        run: shellcheck -x -S warning bin/bnk lib/bnk/*.sh installer/install.sh installer/lib/*.sh installer/phases/*/*.sh ci/*.sh scripts/*.sh tests/bench/*.sh tests/*.sh apps/*/install.sh
+      - name: actionlint (every workflow and its shell)
+        env: {V: "1.7.12"}
+        run: |
+          base="https://github.com/rhysd/actionlint/releases/download/v$V"; f="actionlint_${V}_linux_amd64.tar.gz"
+          curl -fsSLO "$base/$f" && curl -fsSL "$base/actionlint_${V}_checksums.txt" | grep " $f\$" | sha256sum -c -
+          tar -xzf "$f" actionlint && ./actionlint -color
       - name: terraform fmt + validate
         run: |
           terraform fmt -check -recursive
@@ -25,13 +33,11 @@ jobs:
       - name: misconfiguration scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0 (tags were re-issued 2026-03-20: pin the commit)
         with: {scan-type: config, scan-ref: ., severity: "HIGH,CRITICAL", exit-code: "0"}
+      - name: bin/bnk against fake terraform, aws and kubectl
+        run: tests/cli.sh
       - name: render tests
         run: tests/render.sh
       - name: benchmark statistics (aggregate.py on cells with known answers)
         run: python3 tests/bench/test_aggregate.py
-      - id: v
-        run: echo "helm=$(yq -r .helm releases/tools.yaml | sed 's/ *#.*//')" >> "$GITHUB_OUTPUT"
-      - uses: azure/setup-helm@v4
-        with: {version: "${{ steps.v.outputs.helm }}"}
       - name: observability (every collector config through the pinned chart and the collector's own validate)
         run: tests/observability.sh

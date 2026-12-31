@@ -1,30 +1,63 @@
 name: deploy
-# Merge to main = intent. Each affected cluster: terraform apply, then BNK install/converge, smoke
-# tests, then the Dynamo stage when the cluster file has GPU nodes on. The apply role only works
-# inside the protected "bnk-eks" environment: its required reviewers are the approval gate. A queued deploy waits; one is never cancelled half way.
+# Merge to main = intent. Each affected cluster: bnk deploy (terraform apply, BNK install or converge,
+# smoke tests, observability when the cluster file turns it on, Dynamo when GPU nodes are on and a
+# release is named). Every step is bin/bnk through the root action.yml: the same command a laptop,
+# GitLab or Jenkins runs. Per cluster, pipeline.ci in the cluster file may name its own runner,
+# environment, apply role and installer; otherwise the repository variables apply.
+# A queued deploy waits; one is never cancelled half way.
 on:
   push:
     branches: [main]
-    paths: [clusters/**, platforms/**, releases/**, installer/**]
+    paths: [clusters/**, platforms/**, releases/**, installer/**, apps/**, argocd/**, lib/**, bin/**]
   workflow_dispatch:
     inputs:
       cluster: {description: "clusters/<name>.yaml (empty = every enabled cluster)", required: false, default: ""}
-permissions: {contents: read, id-token: write}
+permissions: {contents: read}
 concurrency: {group: bnk-deploy, cancel-in-progress: false}
-# vars.BNK_INSTALLER picks who installs BNK on the cluster: "argocd" (GitOps, default) or "pipeline".
+env:
+  # Organisation defaults; a cluster file's pipeline: block wins over every one of them.
+  BNK_DEFAULT_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  BNK_DEFAULT_STATE_REGION: ${{ vars.AWS_REGION }}
+  BNK_DEFAULT_ADMIN_ROLE_ARNS: ${{ vars.EKS_ADMIN_ROLE_ARNS }}
+  BNK_DEFAULT_PERMISSIONS_BOUNDARY_ARN: ${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}
+  BNK_DEFAULT_INSTALLER: ${{ vars.BNK_INSTALLER || 'argocd' }}
 jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      clusters: ${{ steps.t.outputs.clusters }}
+      argocd: ${{ steps.t.outputs.argocd }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0}
+      - uses: ./
+        with: {command: setup-tools}
+      - id: t
+        env: {IN: "${{ inputs.cluster }}", BEFORE: "${{ github.event.before }}", AFTER: "${{ github.sha }}", EV: "${{ github.event_name }}"}
+        run: |
+          if [[ "$EV" == workflow_dispatch && -n "$IN" ]]; then
+            [[ "$IN" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$IN" ]] || { echo "::error::not a cluster file: $IN"; exit 1; }
+            files=("$IN")
+          elif [[ "$EV" == workflow_dispatch ]]; then mapfile -t files < <(bin/bnk affected --all)
+          else mapfile -t files < <(bin/bnk affected "$BEFORE" "$AFTER"); fi
+          for c in "${files[@]}"; do [[ "$c" =~ ^clusters/[a-z0-9-]+\.yaml$ ]] || { echo "::error::refusing target '$c'"; exit 1; }; done
+          t="$(bin/bnk targets "${files[@]}")"
+          echo "clusters=$t" >> "$GITHUB_OUTPUT"
+          echo "argocd=$(jq --arg d "$BNK_DEFAULT_INSTALLER" 'any(.[]; (.installer // "" | if . == "" then $d else . end) == "argocd")' <<<"$t")" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "target: \(.name) (\(.cluster))"' <<<"$t"
   image:
     # The installer runner image for exactly this commit, referenced by digest (Argo CD mode). It goes
     # to the account's private ECR repo (infra/bootstrap): EKS nodes pull it with their node role, so
     # the cluster needs no registry credentials. Tags are immutable: a rerun reuses the pushed image.
-    if: vars.BNK_INSTALLER != 'pipeline'
+    needs: targets
+    if: needs.targets.outputs.argocd == 'true'
     runs-on: ubuntu-24.04
     environment: bnk-eks
     permissions: {contents: read, id-token: write}
     outputs: {ref: "${{ steps.ref.outputs.ref }}"}
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
       - id: ref
         env: {REPO_URL: "${{ vars.RUNNER_IMAGE_REPO }}", SHA: "${{ github.sha }}"}
@@ -35,81 +68,32 @@ jobs:
           fi
           digest="$(aws ecr describe-images --repository-name "${REPO_URL#*/}" --image-ids imageTag="$SHA" --query 'imageDetails[0].imageDigest' --output text)"
           echo "ref=$REPO_URL@$digest" >> "$GITHUB_OUTPUT"
-  targets:
-    runs-on: ubuntu-24.04
-    outputs: {clusters: "${{ steps.t.outputs.clusters }}"}
-    steps:
-      - uses: actions/checkout@v4
-        with: {fetch-depth: 0}
-      - id: t
-        env: {IN: "${{ inputs.cluster }}", BEFORE: "${{ github.event.before }}", AFTER: "${{ github.sha }}", EV: "${{ github.event_name }}"}
-        run: |
-          if [ "$EV" = workflow_dispatch ] && [ -n "$IN" ]; then
-            printf '%s' "$IN" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' && [ -f "$IN" ] || { echo "::error::not a cluster file"; exit 1; }
-            list="$IN"
-          elif [ "$EV" = workflow_dispatch ]; then list="$(ci/affected.sh --all)"
-          else list="$(ci/affected.sh "$BEFORE" "$AFTER")"; fi
-          for c in $list; do printf '%s' "$c" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' || { echo "::error::refusing target '$c'"; exit 1; }; done
-          echo "clusters=$(printf '%s\n' $list | jq -R . | jq -sc 'map(select(length>0))')" >> "$GITHUB_OUTPUT"
   deploy:
     needs: [targets, image]
     # !cancelled(), not always(): an always() job ignores Cancel (GitHub docs, workflow cancellation).
     if: ${{ !cancelled() && needs.targets.result == 'success' && needs.targets.outputs.clusters != '[]' && needs.image.result != 'failure' }}
-    strategy: {fail-fast: false, max-parallel: 1, matrix: {cluster: "${{ fromJson(needs.targets.outputs.clusters) }}"}}
-    runs-on: ubuntu-24.04
-    environment: bnk-eks
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(vars.BNK_DEPLOY_PARALLEL || '1') }}
+      matrix: {t: "${{ fromJson(needs.targets.outputs.clusters) }}"}
+    name: deploy ${{ matrix.t.name }}
+    runs-on: ${{ matrix.t.runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    environment: ${{ matrix.t.environment || 'bnk-eks' }}
+    permissions: {contents: read, id-token: write}
     timeout-minutes: 120
-    env: {F: "${{ matrix.cluster }}"}   # matrix value reaches scripts only as "$F", never expanded inline
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1", terraform_wrapper: false}
-      - uses: azure/setup-helm@v4
-        with: {version: v3.19.0}
-      - uses: azure/setup-kubectl@v4
-        with: {version: v1.35.0}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}", role-duration-seconds: 7200}
-      - name: terraform apply
-        env: {BUCKET: "${{ vars.TF_STATE_BUCKET }}", ADMINS: "${{ vars.EKS_ADMIN_ROLE_ARNS }}", BOUNDARY: "${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}", REGION: "${{ vars.AWS_REGION }}"}
-        run: |
-          n="$(yq -r .name "$F")"; p="$(yq -r .platform "$F")"; tf="platforms/$p/terraform"
-          terraform -chdir="$tf" init -input=false -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=$REGION"
-          terraform -chdir="$tf" plan -input=false -out=tf.plan -var "cluster_file=$PWD/$F" \
-            -var "admin_role_arns=$ADMINS" -var "permissions_boundary_arn=$BOUNDARY"
-          tests/tf-guard.sh "$tf" tf.plan        # never detach TMM's NIC by accident
-          terraform -chdir="$tf" apply -input=false tf.plan
-          aws eks update-kubeconfig --name "$n" --region "$(yq -r .aws.region "$F")"
-      - name: secrets
-        env: {FAR_PULL_B64: "${{ secrets.FAR_PULL_B64 }}", BNK_LICENSE_JWT: "${{ secrets.BNK_LICENSE_JWT }}"}
-        run: |
-          [ -n "$FAR_PULL_B64" ] && [ -n "$BNK_LICENSE_JWT" ] || { echo "::error::FAR_PULL_B64 and BNK_LICENSE_JWT secrets are required"; exit 1; }
-          umask 077; printf '%s' "$FAR_PULL_B64" > "$RUNNER_TEMP/far.json"; printf '%s' "$BNK_LICENSE_JWT" > "$RUNNER_TEMP/license.jwt"
-      - name: install BNK (pipeline mode)
-        if: vars.BNK_INSTALLER == 'pipeline'
-        env: {FAR_PULL_JSON: "${{ runner.temp }}/far.json", BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"}
-        run: |
-          installer/install.sh --cluster "$F" --plan
-          installer/install.sh --cluster "$F"
-      - name: install BNK (Argo CD mode)
-        if: vars.BNK_INSTALLER != 'pipeline'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with: {role-to-assume: "${{ matrix.t.apply_role_arn || vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ matrix.t.region }}", role-duration-seconds: 7200}
+      - uses: ./
+        with: {command: deploy, cluster: "${{ matrix.t.cluster }}"}
         env:
-          FAR_PULL_JSON: "${{ runner.temp }}/far.json"
-          BNK_LICENSE_FILE: "${{ runner.temp }}/license.jwt"
-          IMAGE: "${{ needs.image.outputs.ref }}"
-          REPO: "git@github.com:${{ github.repository }}.git"
-          ARGOCD_REPO_SSH_KEY: "${{ secrets.ARGOCD_REPO_SSH_KEY }}"
-          REV: "${{ github.sha }}"
-        run: argocd/applications.sh --cluster "$F" --image "$IMAGE" --repo "$REPO" --revision "$REV" --wait
-      - name: smoke tests
-        run: tests/smoke.sh --cluster "$F"
-      - name: Dynamo stage
-        # Only while git switches the GPU nodes on and names a dynamo release. The GPU test window
-        # (GPU on, Dynamo, bench, GPU off) is the e2e workflow.
-        run: |
-          if [ "$(yq -r '.aws.gpu_nodes.enabled // false' "$F")" = true ] && [ -n "$(yq -r '.dynamo // ""' "$F")" ]; then
-            apps/dynamo/install.sh --cluster "$F"
-          else echo "no GPU nodes or no dynamo release in $F: Dynamo stage skipped"; fi
+          FAR_PULL_B64: ${{ secrets.FAR_PULL_B64 }}
+          BNK_LICENSE_JWT: ${{ secrets.BNK_LICENSE_JWT }}
+          ARGOCD_REPO_SSH_KEY: ${{ secrets.ARGOCD_REPO_SSH_KEY }}
+          BNK_IMAGE: ${{ needs.image.outputs.ref }}
+          BNK_REPO: git@github.com:${{ github.repository }}.git
+          BNK_REVISION: ${{ github.sha }}
       - name: diagnostics on failure
         if: failure()
         run: |
@@ -117,6 +101,4 @@ jobs:
           kubectl -n f5-cne-system get cneinstance,infra -o yaml | yq '.items[].status' || true
           kubectl -n f5-cne-core logs deploy/f5-lifecycle-operator --tail=80 || true
           kubectl -n f5-cne-system logs deploy/f5-cne-controller -c f5-cne-controller --tail=80 || true
-      - name: wipe secrets
-        if: always()
-        run: rm -f "$RUNNER_TEMP/far.json" "$RUNNER_TEMP/license.jwt"
+          kubectl -n argocd get applications -o wide 2>/dev/null || true

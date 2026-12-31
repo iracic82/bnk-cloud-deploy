@@ -1,28 +1,64 @@
 name: drift
-# Every 6 hours: plan each enabled cluster. Any change (a replaced TMM node that lost its ENI, a hand
-# edit in the console) opens or updates one issue per cluster.
+# Every 6 hours: plan each enabled cluster with its own plan role and region. Any change (a replaced
+# TMM node that lost its ENI, a hand edit in the console) opens or updates one issue per cluster;
+# an issue closes itself once the cluster matches git again.
 on:
   schedule: [{cron: "17 */6 * * *"}]
   workflow_dispatch: {}
-permissions: {contents: read, id-token: write, issues: write}
+permissions: {contents: read}
 jobs:
-  drift:
+  targets:
     runs-on: ubuntu-24.04
+    outputs: {clusters: "${{ steps.t.outputs.clusters }}"}
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: "1.16.1", terraform_wrapper: false}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_PLAN_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
-      - env: {GH_TOKEN: "${{ github.token }}", BUCKET: "${{ vars.TF_STATE_BUCKET }}"}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./
+        with: {command: setup-tools}
+      - id: t
         run: |
-          for f in $(ci/affected.sh --all); do
-            n="$(yq -r .name "$f")"; p="$(yq -r .platform "$f")"; tf="platforms/$p/terraform"
-            terraform -chdir="$tf" init -input=false -reconfigure -backend-config="bucket=$BUCKET" -backend-config="key=$p/$n.tfstate" -backend-config="region=${{ vars.AWS_REGION }}" >/dev/null
-            set +e; terraform -chdir="$tf" plan -input=false -lock=false -no-color -detailed-exitcode -var "cluster_file=$PWD/$f" > plan.txt 2>&1; rc=$?; set -e
-            [ "$rc" = 0 ] && continue
-            title="drift: $n"
-            body="$(printf 'terraform plan exit %s\n\n```\n%s\n```' "$rc" "$(tail -c 50000 plan.txt)")"
-            num="$(gh issue list --state open --search "$title in:title" --json number -q '.[0].number')"
-            if [ -n "$num" ]; then gh issue comment "$num" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
-          done
+          mapfile -t files < <(bin/bnk affected --all)
+          echo "clusters=$(bin/bnk targets "${files[@]}")" >> "$GITHUB_OUTPUT"
+  drift:
+    needs: targets
+    if: needs.targets.outputs.clusters != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: {t: "${{ fromJson(needs.targets.outputs.clusters) }}"}
+    name: drift ${{ matrix.t.name }}
+    runs-on: ${{ matrix.t.runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    permissions: {contents: read, id-token: write, issues: write}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with: {role-to-assume: "${{ matrix.t.plan_role_arn || vars.AWS_PLAN_ROLE_ARN }}", aws-region: "${{ matrix.t.region }}"}
+      - id: plan
+        uses: ./
+        continue-on-error: true
+        with: {command: plan, cluster: "${{ matrix.t.cluster }}", args: --no-lock}
+        env:
+          BNK_DEFAULT_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          BNK_DEFAULT_STATE_REGION: ${{ vars.AWS_REGION }}
+          BNK_DEFAULT_ADMIN_ROLE_ARNS: ${{ vars.EKS_ADMIN_ROLE_ARNS }}
+          BNK_DEFAULT_PERMISSIONS_BOUNDARY_ARN: ${{ vars.AWS_PERMISSIONS_BOUNDARY_ARN }}
+          BNK_PLAN_FILE: ${{ runner.temp }}/drift.tfplan
+      - name: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.t.name }}
+          CL: ${{ matrix.t.cluster }}
+          RC: ${{ steps.plan.outputs.exit-code }}
+          PLANFILE: ${{ runner.temp }}/drift.tfplan
+        run: |
+          title="drift: $NAME"
+          num="$(gh issue list --state open --search "\"$title\" in:title" --json number,title -q ".[] | select(.title == \"$title\") | .number" | head -1)"
+          if [[ "$RC" == 0 ]]; then
+            [[ -n "$num" ]] && gh issue close "$num" --comment "No drift on $(date -u +%FT%TZ): the cluster matches git again."
+            exit 0
+          fi
+          tfdir="platforms/$(yq -r .platform "$CL")/terraform"
+          if [[ -f "$PLANFILE" ]]; then terraform -chdir="$tfdir" show -no-color "$PLANFILE" > plan.txt 2>&1 || true; else echo "plan failed: see the run log" > plan.txt; fi
+          # shellcheck disable=SC2016  # the backticks are a markdown fence, not a command
+          body="$(printf 'terraform plan exit %s ([run](%s))\n\n```\n%s\n```' "$RC" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$(tail -c 50000 plan.txt)")"
+          if [[ -n "$num" ]]; then gh issue comment "$num" --body "$body"; else gh issue create --title "$title" --body "$body"; fi

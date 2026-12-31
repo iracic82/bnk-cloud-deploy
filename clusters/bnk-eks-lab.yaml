@@ -3,7 +3,7 @@
 # releases/, which holds every component version for that release.
 name: bnk-eks-lab # must start with bnk-eks-: the pipeline's IAM rights are scoped to that prefix
 platform: eks
-environment: lab # policy from environments/<env>.yaml (timeouts, approvals, licence rules)
+environment: lab # a label for people; no code reads it
 enabled: false # lab: built and destroyed only by e2e.yml; a push to main must not create it
 bnk: 2.4.3 # -> releases/bnk/2.4.3.yaml
 dynamo: 1.8.0 # -> releases/dynamo/1.8.0.yaml (omit to skip the inference stack)

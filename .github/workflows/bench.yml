@@ -1,33 +1,67 @@
 name: bench
-# On demand: AIPerf (client) + server metrics (vLLM, Dynamo, EPP, GPU) reconciled, and iperf3 through
-# TMM. Results are uploaded as an artifact with a markdown report per run.
+# On demand, against a cluster that already serves a model (GPU nodes on, Dynamo installed: deploy
+# with gpu_nodes.enabled, or an e2e run without teardown). AIPerf client numbers and server metrics
+# (vLLM, Dynamo, EPP, GPU) reconciled per run. URLs and the model come from the cluster file, as in
+# e2e. For a GPU window that switches GPUs on and off around the benchmark, use e2e instead.
 on:
   workflow_dispatch:
     inputs:
       cluster: {description: "clusters/<name>.yaml", required: true}
-      target: {description: "direct | bnk-rr | bnk-epp", required: true, default: bnk-epp}
-      workload: {description: "smoke | sweep | prefix", required: true, default: smoke}
-      url: {description: "base URL of the target (VIP or Service)", required: true}
-      model: {description: "served model name", required: true, default: Qwen/Qwen3-0.6B}
-permissions: {contents: read, id-token: write}
+      mode: {description: "matrix | production", type: choice, options: [matrix, production], default: matrix}
+      targets: {description: "matrix: direct bnk-rr bnk-epp dynamo-frontend (any of them)", required: false, default: "direct bnk-rr bnk-epp dynamo-frontend"}
+      workloads: {description: "matrix: smoke prefix (none = skip)", required: false, default: "smoke prefix"}
+      sweep: {description: "matrix: targets that get the concurrency sweep (none = skip)", required: false, default: "none"}
+      reps: {description: "production: repetitions per cell", required: false, default: "5"}
+permissions: {contents: read}
+concurrency: {group: "bench-${{ inputs.cluster }}", cancel-in-progress: false}
 jobs:
-  bench:
+  target:
     runs-on: ubuntu-24.04
-    environment: bnk-eks
+    outputs: {t: "${{ steps.t.outputs.t }}"}
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_APPLY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}"}
-      - env: {F: "${{ inputs.cluster }}", REGION: "${{ vars.AWS_REGION }}"}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./
+        with: {command: setup-tools}
+      - id: t
+        env:
+          F: ${{ inputs.cluster }}
+          TARGETS: ${{ inputs.targets }}
+          WL: ${{ inputs.workloads != 'none' && inputs.workloads || '' }}
+          SWEEP: ${{ inputs.sweep != 'none' && inputs.sweep || '' }}
+          REPS: ${{ inputs.reps }}
         run: |
-          printf '%s' "$F" | grep -qxE 'clusters/[a-z0-9-]+\.yaml' && [ -f "$F" ] || { echo "::error::not a cluster file"; exit 1; }
-          aws eks update-kubeconfig --name "$(yq -r .name "$F")" --region "$REGION"
-      - env: {T: "${{ inputs.target }}", W: "${{ inputs.workload }}", U: "${{ inputs.url }}", M: "${{ inputs.model }}"}
+          [[ "$F" =~ ^clusters/[a-z0-9-]+\.yaml$ && -f "$F" ]] || { echo "::error::not a cluster file"; exit 1; }
+          [[ -n "$(yq -r '.dynamo // ""' "$F")" ]] || { echo "::error::$F names no dynamo release: nothing serves a model"; exit 1; }
+          for t in $TARGETS $SWEEP; do [[ "$t" =~ ^(direct|bnk-rr|bnk-epp|dynamo-frontend)$ ]] || { echo "::error::unknown target '$t'"; exit 1; }; done
+          for w in $WL; do [[ "$w" =~ ^(smoke|prefix)$ ]] || { echo "::error::unknown workload '$w'"; exit 1; }; done
+          [[ "$REPS" =~ ^[1-9][0-9]?$ ]] || { echo "::error::reps: 1 to 99"; exit 1; }
+          echo "t=$(bin/bnk targets "$F" | jq -c '.[0]')" >> "$GITHUB_OUTPUT"
+  bench:
+    needs: target
+    name: bench ${{ fromJson(needs.target.outputs.t).name }} (${{ inputs.mode }})
+    runs-on: ${{ fromJson(needs.target.outputs.t).runner || vars.BNK_RUNNER || 'ubuntu-24.04' }}
+    environment: ${{ fromJson(needs.target.outputs.t).environment || 'bnk-eks' }}
+    permissions: {contents: read, id-token: write}
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ fromJson(needs.target.outputs.t).apply_role_arn || vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ fromJson(needs.target.outputs.t).region }}
+          role-duration-seconds: 21600
+      - uses: ./
+        with: {command: setup-tools}
+      - env:
+          F: ${{ inputs.cluster }}
+          MODE: ${{ inputs.mode }}
+          TARGETS: ${{ inputs.targets }}
+          WL: ${{ inputs.workloads != 'none' && inputs.workloads || '' }}
+          SWEEP: ${{ inputs.sweep != 'none' && inputs.sweep || '' }}
+          REPS: ${{ inputs.reps }}
         run: |
-          case "$T" in direct|bnk-rr|bnk-epp) ;; *) echo "::error::bad target"; exit 1;; esac
-          case "$W" in smoke|sweep|prefix) ;; *) echo "::error::bad workload"; exit 1;; esac
-          tests/bench/run.sh --target "$T" --workload "$W" --url "$U" --model "$M" \
-            --scrape "dynamo:nvidia.com/dynamo-component-type=worker:8000"
-      - uses: actions/upload-artifact@v4
+          if [[ "$MODE" == production ]]; then bin/bnk bench production --cluster "$F" --reps "$REPS"
+          else bin/bnk bench matrix --cluster "$F" --targets "$TARGETS" --workloads "$WL" --sweep "$SWEEP"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: {name: "bench-${{ inputs.target }}-${{ inputs.workload }}", path: tests/bench/results/}
+        with: {name: "bench-${{ inputs.mode }}", path: tests/bench/results/, if-no-files-found: ignore}

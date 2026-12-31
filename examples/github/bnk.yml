@@ -1,0 +1,46 @@
+# A workflow for YOUR repository, which holds only cluster files (clusters/*.yaml). The engine comes
+# from bnk-cloud-deploy at the ref you pin (a release tag or a commit SHA), through its action.
+# Copy to .github/workflows/bnk.yml. Needs: an AWS role your repository may assume through GitHub
+# OIDC, a state bucket, and the secrets FAR_PULL_B64 and BNK_LICENSE_JWT. See docs/integration.md.
+name: bnk
+on:
+  pull_request: {paths: [clusters/**]}
+  push: {branches: [main], paths: [clusters/**]}
+  workflow_dispatch:
+    inputs: {cluster: {description: "clusters/<name>.yaml", required: true}}
+permissions: {contents: read}
+concurrency: {group: "bnk-${{ github.event_name == 'pull_request' && github.ref || 'main' }}", cancel-in-progress: false}
+env:
+  BNK_DEFAULT_STATE_BUCKET: my-org-bnk-tfstate        # or pipeline.state.bucket in each cluster file
+  BNK_INSTALLER: pipeline                             # Argo CD mode needs the cluster files in a fork of the engine
+jobs:
+  clusters:
+    runs-on: ubuntu-24.04
+    outputs: {list: "${{ steps.l.outputs.list }}"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0}
+      - id: l
+        env: {IN: "${{ inputs.cluster }}", BASE: "${{ github.event.pull_request.base.sha || github.event.before }}"}
+        run: |
+          if [[ -n "$IN" ]]; then files=("$IN"); else mapfile -t files < <(git diff --name-only --diff-filter=d "$BASE" HEAD -- 'clusters/*.yaml'); fi
+          echo "list=$(printf '%s\n' "${files[@]}" | jq -R . | jq -sc 'map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+  bnk:
+    needs: clusters
+    if: needs.clusters.outputs.list != '[]'
+    strategy: {fail-fast: false, matrix: {cluster: "${{ fromJson(needs.clusters.outputs.list) }}"}}
+    runs-on: ubuntu-24.04
+    environment: ${{ github.event_name == 'pull_request' && 'bnk-plan' || 'bnk-prod' }}
+    permissions: {contents: read, id-token: write}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with: {role-to-assume: "${{ vars.AWS_ROLE_ARN }}", aws-region: us-east-1, role-duration-seconds: 7200}
+      - uses: iracic82/bnk-cloud-deploy@main          # pin a tag or SHA
+        with:
+          command: ${{ github.event_name == 'pull_request' && 'plan' || 'deploy' }}
+          cluster: ${{ matrix.cluster }}
+        env:
+          FAR_PULL_B64: ${{ secrets.FAR_PULL_B64 }}
+          BNK_LICENSE_JWT: ${{ secrets.BNK_LICENSE_JWT }}

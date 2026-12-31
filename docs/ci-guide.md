@@ -4,18 +4,24 @@ Seven GitHub Actions workflows run everything. Four start on their own (pull req
 schedule); three you start by hand from the Actions tab or with `gh workflow run`. This guide covers
 what each one does, how to run the common tasks, and how to read a failure.
 
+Every workflow is a thin wrapper: its steps call `bin/bnk` through the root `action.yml`, the same
+command you run on a laptop, so a workflow never holds logic of its own. Each cluster may name its own
+runner, environment, roles and installer in its `pipeline:` block ([configuration.md](configuration.md));
+the repository variables are the defaults. To drive the same engine from GitLab, Jenkins or your own
+GitHub repository, see [integration.md](integration.md).
+
 Setup (roles, variables, secrets, environments) is in [getting-started.md](getting-started.md).
 
 ## The workflows at a glance
 
 | Workflow | Starts on | AWS role | Environment (approval) | Does |
 |---|---|---|---|---|
-| `ci` | every pull request, every push to `main` | none | none | shellcheck, `terraform fmt` and `validate`, Trivy config scan, render tests, benchmark statistics tests, collector config validation |
-| `plan` | pull requests touching `clusters/`, `platforms/`, `releases/`, `installer/` | plan (read-only) | none | `terraform plan` for each affected cluster, posted as one PR comment; fails if a plan would detach TMM's NIC |
-| `deploy` | push to `main` touching the same paths; or by hand | apply | `bnk-eks` | apply, BNK install, smoke test, Dynamo (if GPUs are on in git) for each affected cluster |
-| `drift` | every 6 hours (minute 17); or by hand | plan | none | plans every enabled cluster; opens or updates the issue `drift: <name>` when anything differs |
+| `ci` | every pull request, every push to `main` | none | none | shellcheck, actionlint, `terraform fmt` and `validate`, Trivy config scan, `bin/bnk` against fake terraform/aws/kubectl, render tests, benchmark statistics tests, collector config validation |
+| `plan` | pull requests touching `clusters/`, `platforms/`, `releases/`, `installer/`, `lib/`, `bin/` | plan (read-only) | none | `bnk plan` for each affected cluster in parallel, one PR comment per cluster updated in place; fails if a plan would detach TMM's NIC |
+| `deploy` | push to `main` touching those paths or `apps/`, `argocd/`; or by hand | apply | `bnk-eks` | `bnk deploy` for each affected cluster: apply, BNK install, smoke test, observability (unless `mode: off`), Dynamo (if GPUs are on in git) |
+| `drift` | every 6 hours (minute 17); or by hand | plan | none | plans every enabled cluster in parallel; opens or updates the issue `drift: <name>` when anything differs, and closes it once the cluster matches git again |
 | `e2e` | by hand | apply | `bnk-eks`, then `bnk-eks-destroy` for teardown | the whole path for one cluster file, including a temporary GPU window and the benchmarks |
-| `bench` | by hand | apply | `bnk-eks` | one AIPerf run against a running cluster |
+| `bench` | by hand | apply | `bnk-eks` | the benchmark matrix (any targets and workloads) or the production benchmark against a cluster that already serves a model |
 | `destroy` | by hand | apply | `bnk-eks-destroy` | removes one cluster and checks nothing is left |
 
 `deploy`, `e2e` and `destroy` share one concurrency group, `bnk-deploy`. A second run waits for the
@@ -28,7 +34,7 @@ first and is never cancelled half way, so two runs never change AWS at the same 
 | Changed path | Affected clusters |
 |---|---|
 | `clusters/<name>.yaml` | that cluster |
-| `installer/**` or `releases/tools.yaml` | every enabled cluster |
+| `installer/**`, `apps/**`, `argocd/**`, `lib/**`, `bin/**` or `releases/tools.yaml` | every enabled cluster |
 | `platforms/<p>/**` | every enabled cluster on platform `<p>` |
 | `releases/bnk/<v>.yaml` | every enabled cluster with `bnk: <v>` |
 
@@ -117,24 +123,23 @@ How long it takes, from run 52789644703: infra, BNK and smoke 21 minutes; observ
 GPU nodes 16 minutes; Dynamo with a model download 11 minutes; GPU off 9 minutes; teardown 19 minutes.
 The production benchmark adds about 150 minutes. The job limit is 345 minutes.
 
-### Run one benchmark on a running cluster
+### Run benchmarks on a running cluster
+
+The cluster needs GPU nodes on and Dynamo installed (`gpu_nodes.enabled: true` in git, or an `e2e`
+run with `teardown=false`). URLs and the model come from the cluster file, as in `e2e`.
 
 ```sh
-gh workflow run bench.yml -f cluster=clusters/bnk-eks-prod1.yaml \
-  -f target=bnk-epp -f workload=smoke -f url=http://10.60.10.110 -f model=Qwen/Qwen3-8B
+# the matrix: any of direct bnk-rr bnk-epp dynamo-frontend, any workloads
+gh workflow run bench.yml -f cluster=clusters/bnk-eks-prod1.yaml -f mode=matrix \
+  -f targets="bnk-rr bnk-epp" -f workloads=smoke -f sweep=none
+# one cell
+gh workflow run bench.yml -f cluster=clusters/bnk-eks-prod1.yaml -f targets=bnk-epp -f workloads=prefix -f sweep=none
+# the production benchmark (SLO capacity per path)
+gh workflow run bench.yml -f cluster=clusters/bnk-eks-prod1.yaml -f mode=production -f reps=5
 ```
 
-`url` is the path you are measuring. Gateway VIPs are the cluster's external subnet plus the octets in
-`inference.vips` (110 for the endpoint picker, 112 for round robin, 111 for the Dynamo frontend).
-`direct` is `http://vllm-worker-direct.dynamo.svc:8000`. To find the subnet:
-
-```sh
-aws ssm get-parameter --name /bnk-cloud-deploy/<name>/facts --query Parameter.Value --output text | jq -r .subnets.ext.cidr
-```
-
-Set `model` to the cluster's `inference.model`; the input's default (`Qwen/Qwen3-0.6B`) is not the
-lab's model. The report is in the `bench-<target>-<workload>` artifact. [benchmarks.md](benchmarks.md)
-explains it.
+From a laptop: `bin/bnk bench matrix --cluster F --targets bnk-epp --workloads smoke --sweep ""`.
+The report is in the `bench-<mode>` artifact. [benchmarks.md](benchmarks.md) explains it.
 
 ### Destroy a cluster
 
@@ -185,7 +190,7 @@ Start with the first `FAIL` line in the log; everything after it is consequence.
 | `plan`: `GUARD_FAILED` | the plan replaces or detaches TMM's ENI. Find the attribute that forces it in the full plan |
 | `terraform apply` | the error is usually a quota (vCPU limit for G instances, EIPs) or a name collision; it names the resource |
 | `install BNK` | the installer names the file, line and command that failed, then prints a diagnosis (pods, CNEInstance and Infra status, operator logs). Licence errors appear in phase 50 with F5's own message. "x509: certificate has expired" on a trial licence means BNK 2.4.0 or earlier |
-| `smoke` | it prints the Gateway, the VIP, and whether the VIP is on TMM's ENI. A VIP that reaches the ENI late is a known controller behaviour ([test-results-eks.md](test-results-eks.md#open-with-f5-bnk-243-cne-controller-v149112)) |
+| `smoke` | it prints the Gateway, the VIP, and whether the VIP is on TMM's ENI. A VIP that reaches the ENI late is a known controller behaviour ([test-results-eks.md](test-results-eks.md#open-with-f5-bnk-243-cne-controller-v149112)). The traffic check waits up to `TRAFFIC_WARMUP` seconds (120) for a first answer, then needs 20 of 20; on failure it prints every request's result and the route state |
 | `observability` | each check names what it read; the scraper is read over a port-forward |
 | `dynamo` | worker pods stuck on the model download, or GPU nodes that never joined: check `kubectl -n dynamo get pods` and the node group in the EKS console |
 | `bench` or `production` | the cell that failed and the last lines of its AIPerf log; the full log is in the artifact. A cell fails on any request error, so one `Server disconnected` fails it |
@@ -197,6 +202,9 @@ with `teardown=false`, then run `destroy` yourself when you're done.
 
 ## Pinned versions
 
-Everything CI installs is pinned: Terraform 1.16.1, helm 3.19.0, kubectl 1.35.0 in the workflows;
-charts and tools in `releases/tools.yaml`; Actions by version tag, and the Trivy action by commit
-because its tags were re-issued in March 2026. Bump them in a pull request like any other change.
+Tool versions live in one place, `releases/tools.yaml`: Terraform, kubectl, helm, yq, the AWS CLI,
+charts and images. Workflows, the runner image and laptops install them with `bin/bnk setup-tools`,
+which checks every download against the vendor's SHA-256 list, so no workflow names a version of its
+own (`tests/cli.sh` fails if one does). Actions are pinned by commit SHA with the tag in a comment;
+Dependabot (`.github/dependabot.yml`) proposes updates weekly. Bump anything in a pull request like
+any other change.
